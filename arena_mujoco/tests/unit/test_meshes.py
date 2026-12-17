@@ -86,6 +86,109 @@ def _ball(name: str, pos: tuple[float, float, float]):
     return build
 
 
+_BOARD_TOPS = (0.04, 0.44, 0.84)
+
+
+def _shelf_boards(back: bool) -> list[trimesh.Trimesh]:
+    """Two side panels, three boards and an optional back sheet, each a closed box."""
+    boxes = [trimesh.creation.box(bounds=[[x, 0.0, 0.0], [x + 0.02, 0.3, 1.2]]) for x in (0.0, 0.78)]
+    boxes += [trimesh.creation.box(bounds=[[0.02, 0.0, top - 0.02], [0.78, 0.3, top]]) for top in _BOARD_TOPS]
+    return [*boxes, trimesh.creation.box(bounds=[[0.02, 0.28, 0.0], [0.78, 0.3, 1.2]])] if back else boxes
+
+
+def _joined_shelf() -> trimesh.Trimesh:
+    """The shelf without a back as one closed part: the faces two boxes of a common grid share are left out."""
+    xs, zs = (0.0, 0.02, 0.78, 0.8), (0.0, 0.02, 0.04, 0.42, 0.44, 0.82, 0.84, 1.2)
+    solid = {(i, k) for i in range(3) for k in range(7) if i != 1 or k in (1, 3, 5)}
+    quads = []
+    for i, k in solid:
+        (x0, x1), (z0, z1) = xs[i : i + 2], zs[k : k + 2]
+        quads += [[(x0, 0, z0), (x1, 0, z0), (x1, 0, z1), (x0, 0, z1)], [(x0, 0.3, z0), (x0, 0.3, z1), (x1, 0.3, z1), (x1, 0.3, z0)]]
+        quads += [[(x0, 0, z0), (x0, 0, z1), (x0, 0.3, z1), (x0, 0.3, z0)]] if (i - 1, k) not in solid else []
+        quads += [[(x1, 0, z0), (x1, 0.3, z0), (x1, 0.3, z1), (x1, 0, z1)]] if (i + 1, k) not in solid else []
+        quads += [[(x0, 0, z0), (x0, 0.3, z0), (x1, 0.3, z0), (x1, 0, z0)]] if (i, k - 1) not in solid else []
+        quads += [[(x0, 0, z1), (x1, 0, z1), (x1, 0.3, z1), (x0, 0.3, z1)]] if (i, k + 1) not in solid else []
+    faces = [(4 * n, 4 * n + a, 4 * n + a + 1) for n in range(len(quads)) for a in (1, 2)]
+    shelf = trimesh.Trimesh([corner for quad in quads for corner in quad], faces)
+    assert shelf.is_watertight
+    assert shelf.body_count == 1
+    return shelf
+
+
+def _crate(name: str, top: float):
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        body = spec.worldbody.add_body(name=name, pos=[0.4, 0.15, top + 0.041])
+        body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.1, 0.07, 0.04])
+        body.add_freejoint().name = f'{name}_free'
+        return body
+
+    return build
+
+
+def _hull_bounds(path: Path) -> np.ndarray:
+    return np.array([trimesh.load(file).bounds for file in collision_hulls(str(path))])
+
+
+def test_separate_convex_parts_collide_as_they_are(tmp_path: Path):
+    boxes = _shelf_boards(back=True)
+    path = tmp_path / 'shelf.glb'
+    trimesh.Scene(boxes).export(str(path))
+    bounds = _hull_bounds(path)
+    assert sorted(bounds.round(4).tolist()) == sorted(np.array([box.bounds for box in boxes]).round(4).tolist())
+
+
+@pytest.mark.parametrize('joined', [False, True])
+def test_loose_crates_rest_on_every_board(store: SceneStore, tmp_path: Path, joined: bool):
+    path = tmp_path / 'shelf.glb'
+    trimesh.Scene([_joined_shelf()] if joined else _shelf_boards(back=False)).export(str(path))
+    cache = store.asset_cache(0)
+    store.add_body(0, lambda spec: add_mesh_body(spec, cache, 'shelf', (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), str(path)))
+    for index, top in enumerate(_BOARD_TOPS):
+        store.add_body(0, _crate(f'crate_{index}', top))
+    store.recompile(0)
+    store.step(2000)
+    for index, top in enumerate(_BOARD_TOPS):
+        assert store.get_body_pose(0, f'crate_{index}')[0] == pytest.approx((0.4, 0.15, top + 0.04), abs=0.005)
+
+
+def test_part_with_a_missing_side_is_solid_and_one_with_a_missing_top_is_hollow(store: SceneStore, tmp_path: Path):
+    box = trimesh.creation.box(extents=(0.5, 0.5, 0.5))
+    cache = store.asset_cache(0)
+    for name, gone, x in (('cupboard', (1.0, 0.0, 0.0), 0.0), ('bin', (0.0, 0.0, 1.0), 2.0)):
+        path = tmp_path / f'{name}.glb'
+        trimesh.Trimesh(box.vertices, box.faces[box.face_normals @ gone < 0.5]).export(str(path))
+        store.add_body(0, lambda spec, name=name, x=x, path=path: add_mesh_body(spec, cache, name, (x, 0.0, 0.25), (1.0, 0.0, 0.0, 0.0), str(path)))
+        store.add_body(0, _ball(f'{name}_ball', (x, 0.0, 0.7)))
+        if name == 'cupboard':
+            assert len(collision_hulls(str(path))) == 1
+    store.add_body(0, _floor)
+    store.recompile(0)
+    store.step(1000)
+    assert store.get_body_pose(0, 'cupboard_ball')[0][2] == pytest.approx(0.55, abs=0.01)
+    assert store.get_body_pose(0, 'bin_ball')[0][2] < 0.15
+
+
+def test_flat_part_gets_a_thickness_and_a_needle_is_left_out(store: SceneStore, tmp_path: Path):
+    sheet = trimesh.Trimesh([[0, 0, 0.5], [1, 0, 0.5], [1, 1, 0.5], [0, 1, 0.5]], [[0, 1, 2], [0, 2, 3]], process=False)
+    needle = trimesh.Trimesh([[0, 2, 0], [0.5, 2, 0.5], [1, 2.00001, 1]], [[0, 1, 2]], process=False)
+    path = tmp_path / 'sheet.glb'
+    trimesh.Scene([sheet, needle]).export(str(path))
+    ((low, high),) = _hull_bounds(path)
+    assert (low[2], high[2]) == pytest.approx((0.496, 0.5), abs=1e-4)
+    cache = store.asset_cache(0)
+    store.add_body(0, lambda spec: add_mesh_body(spec, cache, 'sheet', (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), str(path)))
+    store.recompile(0)
+
+
+def test_parts_beyond_the_hull_limit_are_joined(tmp_path: Path):
+    path = tmp_path / 'fence.glb'
+    trimesh.Scene([trimesh.creation.box(bounds=[[0.1 * i, 0.0, 0.0], [0.1 * i + 0.05, 0.05, 1.0]]) for i in range(150)]).export(str(path))
+    bounds = _hull_bounds(path)
+    assert len(bounds) == 128
+    assert bounds.min() == pytest.approx(0.0, abs=1e-4)
+    assert bounds[:, 1, 0].max() == pytest.approx(14.95, abs=1e-3)
+
+
 def test_mesh_body_shows_its_materials_and_collides_as_convex_pieces(store: SceneStore, tmp_path: Path):
     path = _two_material_glb(tmp_path)
     hulls = collision_hulls(path)

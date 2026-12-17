@@ -9,6 +9,8 @@ dependencies = [
     "pillow",
     "pycollada",
     "pyopengl",
+    "scipy",
+    "shapely>=2.1",
     "trimesh>=4,<5",
 ]
 dynamic = ["description", "license", "maintainers", "scripts"]

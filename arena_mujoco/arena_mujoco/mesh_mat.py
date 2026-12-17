@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import hashlib
 import itertools
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     import trimesh
     import trimesh.visual
     from arena_mujoco_msgs.msg import Material as MaterialMsg
+    from scipy.spatial import ConvexHull
 
     from arena_mujoco.scene import AssetCache
 
@@ -40,10 +42,21 @@ _MAX_MESH_FACES = 200_000
 _STL_HEADER_BYTES = 84
 _STL_FACE_BYTES = 50
 _HULL_POINTS = 20_000
-_HULL_CONCAVITY = 0.1
-_MAX_HULLS = 16
+_HULL_VERSION = 3
+_HULL_CONCAVITY = 0.02
+_HULL_TOLERANCE = 0.002
+_WELD = 0.05
+_OPEN_CONCAVITY = 0.05
+_OPEN_SEARCH = {'mcts_iterations': 60, 'mcts_nodes': 10, 'mcts_max_depth': 2}
+_TOP_COVER = 0.9
+_TINY = 10.0
+_MAX_HULLS = 128
+_MIN_SHARE = 8
+_MERGE_NEIGHBORS = 12
+_FACE_CHUNK = 4096
 _MAX_HULL_VERTICES = 32
 _HULL_WORKERS = min(8, os.cpu_count() or 1)
+_HULL_WORKER_KB = 3_000_000
 COLLISION_GROUP = 3
 GLOW_VISUAL_PREFIX = 'glow_'
 _MAX_TEXTURE_PX = 1024
@@ -236,26 +249,200 @@ def _coacd() -> ModuleType:
     return coacd
 
 
+def _welded(mesh: trimesh.Trimesh, gap: float) -> trimesh.Trimesh:
+    """The bare triangles of mesh with vertices up to gap apart made one."""
+    import trimesh
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import KDTree
+
+    pairs = KDTree(mesh.vertices).query_pairs(gap, output_type='ndarray')
+    count = len(mesh.vertices)
+    _, cluster = connected_components(coo_matrix((np.ones(len(pairs)), pairs.T), shape=(count, count)), directed=False)
+    _, first = np.unique(cluster, return_index=True)
+    welded = trimesh.Trimesh(mesh.vertices[first], cluster[mesh.faces], process=False)
+    welded.update_faces(welded.nondegenerate_faces())
+    welded.update_faces(welded.unique_faces())
+    return welded
+
+
+def _holes(part: trimesh.Trimesh, tolerance: float) -> list[tuple[list[int], np.ndarray]]:
+    """Flat boundary loops of part as vertex indices, each with the normal of the face it lacks."""
+    import trimesh
+
+    edges = part.edges[trimesh.grouping.group_rows(part.edges_sorted, require_count=1)]
+    following: dict[int, list[int]] = {}
+    for start, end in edges.tolist():
+        following.setdefault(end, []).append(start)
+    holes = []
+    while following:
+        loop = [next(iter(following))]
+        while loop[-1] in following:
+            onward = following[loop[-1]]
+            loop.append(onward.pop())
+            if not onward:
+                del following[loop[-2]]
+            if loop[-1] == loop[0]:
+                break
+        if loop[-1] != loop[0] or len(loop) < 4:
+            continue
+        rim = part.vertices[loop[:-1]]
+        center = rim.mean(axis=0)
+        normal = np.cross(rim - center, np.roll(rim, -1, axis=0) - center).sum(axis=0)
+        length = np.linalg.norm(normal)
+        if length > 0.0 and np.abs((rim - center) @ normal).max() <= tolerance * length:
+            holes.append((loop[:-1], normal / length))
+    return holes
+
+
+def _closed(part: trimesh.Trimesh, tolerance: float) -> trimesh.Trimesh:
+    """part with its flat holes filled, except the open top of a container: one with depth below it and a bottom."""
+    import shapely
+    import trimesh
+
+    if part.is_watertight:
+        return part
+    holes = _holes(part, tolerance)
+    bottomless = any(normal[2] < -0.5 for _, normal in holes)
+    faces = [np.asarray(part.faces)]
+    for loop, normal in holes:
+        rim = part.vertices[loop]
+        if normal[2] > 0.5 and not bottomless and rim[:, 2].min() - part.bounds[0][2] > _TINY * tolerance:
+            continue
+        center = rim.mean(axis=0)
+        across = np.linalg.svd(normal[None])[2][1]
+        flat = np.column_stack([(rim - center) @ across, (rim - center) @ np.cross(normal, across)])
+        outline = shapely.Polygon(flat)
+        if not outline.is_valid:
+            continue
+        for triangle in shapely.orient_polygons(shapely.get_parts(shapely.constrained_delaunay_triangles(outline))):
+            corners = shapely.get_coordinates(triangle)[:3]
+            faces.append(np.array([[loop[int(np.linalg.norm(flat - corner, axis=1).argmin())] for corner in corners]]))
+    return trimesh.Trimesh(np.asarray(part.vertices), np.concatenate(faces), process=False)
+
+
+def _facing(part: trimesh.Trimesh) -> np.ndarray:
+    """Sum of the face normals of part, weighted by area."""
+    return (part.face_normals * part.area_faces[:, None]).sum(axis=0)
+
+
+def _solid(points: np.ndarray, normal: np.ndarray, tolerance: float) -> list[np.ndarray]:
+    """points as one piece, flat ones given a thickness of tolerance against normal, none when they are a mere line."""
+    _, _, axes = np.linalg.svd(points - points.mean(axis=0), full_matrices=len(points) < 3)
+    _, width, thickness = np.ptp(points @ axes.T, axis=0)
+    if width <= _WELD * tolerance:
+        return []
+    if thickness >= tolerance / 2:
+        return [points]
+    return [np.concatenate([points, points - tolerance * axes[2] * (1.0 if axes[2] @ normal >= 0.0 else -1.0)])]
+
+
+def _convex(part: trimesh.Trimesh, hull: ConvexHull, tolerance: float) -> bool:
+    """True when every face of part lies on its hull, faces may be missing anywhere but on top."""
+    faces = np.flatnonzero(part.area_faces > tolerance**2)
+    offsets = (part.face_normals * part.triangles_center).sum(axis=1)
+    outline = hull.points[hull.vertices].T
+    for chunk in np.array_split(faces, len(faces) // _FACE_CHUNK + 1):
+        if ((part.face_normals[chunk] @ outline).max(axis=1) - offsets[chunk]).max(initial=0.0) > tolerance:
+            return False
+    if part.is_watertight or part.extents[:2].min() < _TINY * tolerance:
+        return True
+    corners = hull.points[hull.simplices]
+    areas = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1) / 2.0
+    top = (np.maximum(hull.equations[:, 2], 0.0) * areas).sum()
+    return (np.maximum(part.face_normals[:, 2], 0.0) * part.area_faces).sum() > _TOP_COVER * top
+
+
+def _decomposed(part: trimesh.Trimesh, tolerance: float, limit: int) -> list[np.ndarray]:
+    """Corner points of at most limit convex pieces that follow the surface of one concave part."""
+    if limit < 2:
+        return [np.asarray(part.vertices)]
+    coacd = _coacd()
+    concavity, search = (_HULL_CONCAVITY, {}) if part.is_watertight else (_OPEN_CONCAVITY, _OPEN_SEARCH)
+    pieces = coacd.run_coacd(
+        coacd.Mesh(np.asarray(part.vertices, dtype=np.float64), np.asarray(part.faces, dtype=np.int32)),
+        threshold=float(np.clip(4.0 * tolerance / part.extents.max(), concavity, 1.0)),
+        max_convex_hull=limit,
+        **search,
+    )
+    return [np.asarray(vertices) for vertices, _ in pieces]
+
+
+def _pieces(parts: Sequence[trimesh.Trimesh], tolerance: float) -> list[np.ndarray]:
+    """Corner points of the convex pieces of parts: a convex or tiny part as it is, the concave ones, the widest first, up to half of what is left of _MAX_HULLS each."""
+    from scipy.spatial import ConvexHull
+
+    pieces, concave = [], []
+    for part in (_closed(part, tolerance) for part in parts):
+        if part.is_watertight and part.volume < 0.0:
+            part.invert()
+        solid = _solid(np.asarray(part.vertices), _facing(part), tolerance)
+        if not solid or len(solid[0]) > len(part.vertices) or part.extents.max() < _TINY * tolerance or _convex(part, ConvexHull(solid[0]), tolerance):
+            pieces += solid
+        else:
+            concave.append(part)
+    room = max(_MAX_HULLS - len(pieces), _MAX_HULLS // 2)
+    concave.sort(key=lambda part: -part.extents[0] * part.extents[1])
+    for part in concave:
+        cut = _decomposed(part, tolerance, min(room, max(room // 2, _MIN_SHARE)))
+        pieces += [solid for points in cut for solid in _solid(points, _facing(part), tolerance)]
+        room = max(room - len(cut), 0)
+    return pieces
+
+
+def _merged_pieces(pieces: list[np.ndarray], limit: int) -> list[np.ndarray]:
+    """pieces joined pair by pair, the pair whose common hull adds the least volume first, until limit are left."""
+    from scipy.spatial import ConvexHull
+
+    hulls = {index: ConvexHull(points) for index, points in enumerate(pieces)}
+    boxes = {index: (points.min(axis=0), points.max(axis=0)) for index, points in enumerate(pieces)}
+    costs: dict[tuple[int, int], float] = {}
+
+    def weigh(index: int, others: Sequence[int]) -> None:
+        low, high = boxes[index]
+        gaps = [np.linalg.norm(np.maximum(0.0, np.maximum(low - boxes[other][1], boxes[other][0] - high))) for other in others]
+        for nearest in np.argsort(gaps, kind='stable')[:_MERGE_NEIGHBORS]:
+            other = others[nearest]
+            joint = ConvexHull(np.concatenate([hulls[index].points, hulls[other].points]))
+            costs[min(index, other), max(index, other)] = joint.volume - hulls[index].volume - hulls[other].volume
+
+    for index in hulls:
+        weigh(index, [other for other in hulls if other != index])
+    for index in range(len(pieces), 2 * len(pieces) - limit):
+        first, second = min(costs, key=lambda pair: (costs[pair], pair))
+        points = np.concatenate([hulls.pop(first).points, hulls.pop(second).points])
+        del boxes[first], boxes[second]
+        for pair in [pair for pair in costs if first in pair or second in pair]:
+            del costs[pair]
+        points = points[ConvexHull(points).vertices]
+        boxes[index] = (points.min(axis=0), points.max(axis=0))
+        others = list(hulls)
+        hulls[index] = ConvexHull(points)
+        weigh(index, others)
+    return [hull.points for hull in hulls.values()]
+
+
 def _write_hulls(out_dir: Path, stem: str, source: Path) -> None:
     """Write the convex pieces of source as <stem>_hull<n>.obj into out_dir, plus the hulls.json manifest."""
     import trimesh
 
-    coacd = _coacd()
     loaded = trimesh.load(str(source))
-    mesh = loaded.to_geometry() if isinstance(loaded, trimesh.Scene) else loaded
-    if not isinstance(mesh, trimesh.Trimesh):
+    meshes = loaded.dump(concatenate=False) if isinstance(loaded, trimesh.Scene) else [loaded]
+    meshes = [mesh for mesh in meshes if isinstance(mesh, trimesh.Trimesh) and len(mesh.faces)]
+    if not meshes:
         raise ValueError(f'{source} holds no triangle mesh')
-    pieces = coacd.run_coacd(
-        coacd.Mesh(np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces, dtype=np.int32)),
-        threshold=_HULL_CONCAVITY,
-        max_convex_hull=_MAX_HULLS,
-    )
+    corners = np.concatenate([mesh.bounds for mesh in meshes])
+    tolerance = _HULL_TOLERANCE * float(np.ptp(corners, axis=0).max())
+    pieces = _pieces([part for mesh in meshes for part in _welded(mesh, _WELD * tolerance).split(only_watertight=False, repair=False)], tolerance)
+    if len(pieces) > _MAX_HULLS:
+        pieces = _merged_pieces(pieces, _MAX_HULLS)
     files = []
-    for index, (vertices, faces) in enumerate(pieces):
+    for index, points in enumerate(pieces):
+        hull = trimesh.convex.convex_hull(points)
         files.append(f'{stem}_hull{index}.obj')
         with open(out_dir / files[-1], 'w') as fh:
-            np.savetxt(fh, vertices, fmt='v %.6f %.6f %.6f')
-            np.savetxt(fh, np.asarray(faces) + 1, fmt='f %d %d %d')
+            np.savetxt(fh, hull.vertices, fmt='v %.6f %.6f %.6f')
+            np.savetxt(fh, np.asarray(hull.faces) + 1, fmt='f %d %d %d')
     (out_dir / 'hulls.json').write_text(json.dumps(files))
 
 
@@ -264,13 +451,19 @@ def collision_hulls(path: str) -> tuple[str, ...]:
     cached = _hulls_cache.get(path)
     if cached is None:
         source = Path(path)
-        out_dir = cache_entry([source], f'hulls:{_HULL_CONCAVITY}:{_MAX_HULLS}', 'hulls.json', lambda stage, stem: _write_hulls(stage, stem, source))
+        out_dir = cache_entry([source], f'hulls:{_HULL_VERSION}:{_HULL_CONCAVITY}:{_HULL_TOLERANCE}:{_OPEN_CONCAVITY}:{_MAX_HULLS}', 'hulls.json', lambda stage, stem: _write_hulls(stage, stem, source))
         cached = _hulls_cache[path] = tuple(str(out_dir / file) for file in json.loads((out_dir / 'hulls.json').read_text()))
     return cached
 
 
+def _hull_workers() -> int:
+    """Files cut at the same time: one per _HULL_WORKER_KB of available memory, at least one and _HULL_WORKERS at most."""
+    meminfo = dict(line.split(':') for line in Path('/proc/meminfo').read_text().splitlines())
+    return max(1, min(_HULL_WORKERS, int(meminfo['MemAvailable'].split()[0]) // _HULL_WORKER_KB))
+
+
 def prepare_hulls(paths: Sequence[str]) -> None:
-    """Decompose the mesh files not in the cache yet, several at a time, a file that fails gets no hulls."""
+    """Decompose the mesh files not in the cache yet, several at a time, a file that fails gets no hulls, and hand the memory freed after each back to the system."""
 
     def decompose(path: str) -> None:
         try:
@@ -278,11 +471,12 @@ def prepare_hulls(paths: Sequence[str]) -> None:
         except Exception as exc:  # noqa: BLE001 - an undecomposable mesh still gets its visual
             _logger.warning(f'{path} collides with nothing, its convex decomposition failed: {exc!r}')
             _hulls_cache[path] = ()
+        ctypes.CDLL(None).malloc_trim(0)
 
     missing = [path for path in dict.fromkeys(paths) if path not in _hulls_cache]
     if missing:
         _coacd()
-        with ThreadPoolExecutor(max_workers=_HULL_WORKERS, thread_name_prefix='mj_hull') as pool:
+        with ThreadPoolExecutor(max_workers=_hull_workers(), thread_name_prefix='mj_hull') as pool:
             list(pool.map(decompose, missing))
 
 
