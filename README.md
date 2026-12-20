@@ -334,7 +334,7 @@ The server advertises the viewport contract `arena cam` drives on every sim, und
 - `test_render_only.py`: a pose packet placing a robot root and its link, with and without a free joint, and skipping bodies the scene does not hold.
 - `test_floors.py`: the top face of a floor slab at its level.
 - `test_stamp.py`: sim time rounded to the nanosecond in a message stamp, with the nanoseconds below one second.
-- `test_odom.py`: the `map -> odom` transform per robot, identity until `SetMapOffset` translates it, and false for an unknown robot.
+- `test_odom.py`: the `map -> odom` transform per robot, identity until `SetMapOffset` translates it, and false for an unknown robot. The odometry twist is in the body frame.
 - `test_humans.py`: actor SDF parsing, clip keys, bone poses per clip with the root advance removed, body poses setting bone world rotations through a `.rig` (a two-bone chain, a spread joint, unmapped bones holding the neutral stance, a driver bone, soles found through the `.rig`), the skin a spawned pedestrian wears as the renderer draws it, rays hitting the capsule under it, a wire body pose taking precedence over clips, a missing or jointless rig playing its clips, the walk clip advancing by distance and idle when standing, bones and skins leaving with their body.
 
 Run with `arena test arena_mujoco`.

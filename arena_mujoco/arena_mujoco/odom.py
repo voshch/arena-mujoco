@@ -109,7 +109,7 @@ def _freejoint_twist(
     data: mujoco.MjData,
     body_id: int,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """Return (linear, angular) velocities from the freejoint dof, or zeros."""
+    """Return (linear, angular) velocities of the freejoint body in its own frame, or zeros."""
     import mujoco as mj
 
     jnt_adr = int(model.body_jntadr[body_id])
@@ -118,7 +118,8 @@ def _freejoint_twist(
         return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
 
     dof_adr = int(model.jnt_dofadr[jnt_adr])
-    vx, vy, vz = float(data.qvel[dof_adr]), float(data.qvel[dof_adr + 1]), float(data.qvel[dof_adr + 2])
+    linear = data.xmat[body_id].reshape(3, 3).T @ data.qvel[dof_adr : dof_adr + 3]
+    vx, vy, vz = float(linear[0]), float(linear[1]), float(linear[2])
     wx, wy, wz = float(data.qvel[dof_adr + 3]), float(data.qvel[dof_adr + 4]), float(data.qvel[dof_adr + 5])
     return (vx, vy, vz), (wx, wy, wz)
 

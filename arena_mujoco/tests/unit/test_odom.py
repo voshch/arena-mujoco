@@ -1,3 +1,6 @@
+import math
+
+import mujoco
 import pytest
 import rclpy
 from arena_mujoco_msgs.srv import SetMapOffset
@@ -106,3 +109,17 @@ def test_the_tf_publisher_of_an_env_goes_with_its_last_robot():
     finally:
         node.destroy_node()
         rclpy.shutdown(context=context)
+
+
+def test_the_twist_of_a_turned_body_is_in_its_own_frame():
+    spec = mujoco.MjSpec()
+    body = spec.worldbody.add_body(name='base', quat=[math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)])
+    body.add_freejoint()
+    body.add_geom(size=[0.1, 0.1, 0.1])
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    data.qvel[:] = [0.0, 1.0, 0.0, 0.0, 0.0, 0.5]
+    mujoco.mj_forward(model, data)
+    linear, angular = odom._freejoint_twist(model, data, model.body('base').id)
+    assert linear == pytest.approx((1.0, 0.0, 0.0))
+    assert angular == pytest.approx((0.0, 0.0, 0.5))
