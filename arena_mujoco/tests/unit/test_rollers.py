@@ -22,7 +22,7 @@ _WHEELS = {
 }
 
 
-def _urdf(tmp_path: Path, mu: float = 1.0, mu2: float = 0.0, wheel_yaw: float = 0.0, frame: str = 'gz:expressed_in="base_footprint"') -> Path:
+def _urdf(tmp_path: Path, mu: float = 1.0, mu2: float = 0.0, wheel_yaw: float = 0.0, frame: str = 'gz:expressed_in="base_footprint"', grip: str | None = None) -> Path:
     parts = [
         '<robot name="r" xmlns:gz="http://gazebosim.org/schema">',
         '<link name="base_footprint"/>',
@@ -37,7 +37,7 @@ def _urdf(tmp_path: Path, mu: float = 1.0, mu2: float = 0.0, wheel_yaw: float = 
             f'<joint name="{name}_wheel_joint" type="continuous"><parent link="base_link"/><child link="{name}_wheel_link"/>',
             f'<origin xyz="{x} {y} 0" rpy="0 0 {wheel_yaw}"/><axis xyz="{np.sin(wheel_yaw)} {np.cos(wheel_yaw)} 0"/></joint>',
             f'<gazebo reference="{name}_wheel_link"><collision><surface><friction><ode><mu>{mu}</mu><mu2>{mu2}</mu2>',
-            f'<fdir1 {frame}>{fdir1}</fdir1></ode></friction></surface></collision></gazebo>',
+            f'<fdir1 {frame}>{grip or fdir1}</fdir1></ode></friction></surface></collision></gazebo>',
         ]
     parts.append('</robot>')
     path = tmp_path / 'r.urdf'
@@ -162,3 +162,31 @@ def test_rollers_leave_the_robot_mass_unchanged(store: SceneStore, tmp_path: Pat
     model = store.get_model(0)
     assert model.body_mass.sum() == pytest.approx(plain.body_mass.sum())
     assert model.njnt == plain.njnt + 1 + 12 * len(_WHEELS)
+
+
+def _sideways_speed(store: SceneStore, force: float) -> float:
+    model = store.get_model(0)
+    data = store.get_data(0)
+    store.step(250)
+    data.xfrc_applied[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'r_base_link'), 1] = force
+    store.step(500)
+    vadr = int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'r_base_footprint_free')])
+    speeds = []
+    for _ in range(500):
+        store.step(1)
+        speeds.append(data.qvel[vadr + 1])
+    return float(np.mean(speeds))
+
+
+def test_wheels_sliding_across_at_half_their_grip_hold_the_base_below_half_its_weight(store: SceneStore, tmp_path: Path):
+    urdf = _urdf(tmp_path, mu=1.0, mu2=0.5, grip='1 0 0')
+    assert [wheel.slip for wheel in roller_wheels(ET.parse(urdf).getroot())] == [0.5] * len(_WHEELS)
+    _spawn(store, urdf)
+    weight = float(store.get_model(0).body_mass.sum()) * 9.81
+    assert abs(_sideways_speed(store, 0.3 * weight)) < 0.05
+
+
+def test_wheels_sliding_across_at_half_their_grip_give_way_above_half_the_weight(store: SceneStore, tmp_path: Path):
+    _spawn(store, _urdf(tmp_path, mu=1.0, mu2=0.5, grip='1 0 0'))
+    weight = float(store.get_model(0).body_mass.sum()) * 9.81
+    assert _sideways_speed(store, 0.7 * weight) > 1.0

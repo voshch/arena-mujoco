@@ -1,4 +1,4 @@
-"""Passive rollers for wheels whose URDF declares grip along one ground direction only."""
+"""Passive rollers for wheels whose URDF declares more grip along one ground direction than across it."""
 
 from __future__ import annotations
 
@@ -23,12 +23,13 @@ _logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class RollerWheel:
-    """A wheel link gripping only along `grip`, both vectors in the link frame at zero joint angles."""
+    """A wheel link gripping along `grip` and across it at `slip` of that grip, both vectors in the link frame at zero joint angles."""
 
     link: str
     grip: tuple[float, float, float]
     down: tuple[float, float, float]
     friction: float
+    slip: float = 0.0
 
 
 def _rpy_matrix(rpy: str) -> np.ndarray:
@@ -97,7 +98,7 @@ def _coefficient(gazebo: ET.Element, *tags: str) -> float | None:
 
 
 def roller_wheels(root: ET.Element) -> list[RollerWheel]:
-    """Links whose <gazebo> friction grips along fdir1 and slides across it at a tenth or less, or the reverse."""
+    """Links whose <gazebo> friction grips more along fdir1 than across it, or the reverse, sliding freely across at a tenth or less."""
     rotations = _link_rotations(root)
     wheels: list[RollerWheel] = []
     for gazebo in root.findall('gazebo'):
@@ -110,7 +111,7 @@ def roller_wheels(root: ET.Element) -> list[RollerWheel]:
         along = _vector(direction)
         mu = _coefficient(gazebo, 'mu', 'mu1')
         mu2 = _coefficient(gazebo, 'mu2')
-        if along is None or mu is None or mu2 is None or max(mu, mu2) <= 0.0 or min(mu, mu2) > _SLIP_RATIO * max(mu, mu2):
+        if along is None or mu is None or mu2 is None or min(mu, mu2) >= max(mu, mu2):
             continue
         frame = direction.attrib.get(_GZ_EXPRESSED_IN, link)
         if frame not in rotations:
@@ -126,6 +127,7 @@ def roller_wheels(root: ET.Element) -> list[RollerWheel]:
                 grip=(float(grip[0]), float(grip[1]), float(grip[2])),
                 down=(float(down[0]), float(down[1]), float(down[2])),
                 friction=max(mu, mu2),
+                slip=0.0 if min(mu, mu2) <= _SLIP_RATIO * max(mu, mu2) else min(mu, mu2) / max(mu, mu2),
             )
         )
     return wheels
@@ -198,7 +200,8 @@ def _welded(body: mujoco.MjsBody) -> list[mujoco.MjsBody]:
 
 
 def add_rollers(spec: mujoco.MjSpec, wheels: list[RollerWheel]) -> None:
-    """Replace each wheel's own collision by free-spinning rollers around its rim."""
+    """Replace each wheel's own collision by rollers around its rim, turning against `slip` of the wheel's grip at an even share of the robot's weight, with the wheel's mass across them."""
+    weight = sum(body.mass for body in spec.bodies) * abs(float(spec.option.gravity[2])) / max(len(wheels), 1)
     for wheel in wheels:
         body = spec.body(wheel.link)
         if body is None or len(body.joints) != 1 or body.joints[0].type != mujoco.mjtJoint.mjJNT_HINGE:
@@ -217,6 +220,7 @@ def add_rollers(spec: mujoco.MjSpec, wheels: list[RollerWheel]) -> None:
         for geom in colliders:
             geom.contype = 0
             geom.conaffinity = 0
+        wheel_mass = body.mass
         roller_mass = body.mass * _MASS_SHARE / _ROLLERS
         body.fullinertia = [value * (1.0 - _MASS_SHARE) for value in body.fullinertia]
         body.inertia = [value * (1.0 - _MASS_SHARE) for value in body.inertia]
@@ -226,7 +230,11 @@ def add_rollers(spec: mujoco.MjSpec, wheels: list[RollerWheel]) -> None:
         for index, (origin, axis, spheres) in enumerate(roller_layout(radius, axle, down, grip)):
             name = f'{wheel.link}_roller_{index}'
             roller = body.add_body(name=name, pos=list(origin))
-            roller.add_joint(name=name, type=mujoco.mjtJoint.mjJNT_HINGE, axis=list(axis))
+            joint = roller.add_joint(name=name, type=mujoco.mjtJoint.mjJNT_HINGE, axis=list(axis))
+            if wheel.slip > 0.0:
+                reach = float(np.mean([size for _, size in spheres]))
+                joint.frictionloss = wheel.slip * wheel.friction * weight * reach
+                joint.armature = wheel_mass * reach**2
             for offset, sphere_radius in spheres:
                 roller.add_geom(
                     type=mujoco.mjtGeom.mjGEOM_SPHERE,
