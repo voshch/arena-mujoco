@@ -38,10 +38,7 @@ def test_a_velocity_servo_on_a_35_mnm_motor_spins_its_wheel_up_within_a_second(t
     assert data.qvel[model.joint('drive').dofadr[0]] == pytest.approx(12.55, rel=0.05)
 
 
-def test_a_weak_motor_spawned_into_a_compiled_scene_keeps_its_force_limit(tmp_path: Path):
-    robot = _wheel(tmp_path, '<limit effort="0.035" velocity="20"/>')
-    drive = robot.joint('drive')
-    drive.armature = _armature_floor(drive)
+def _spawn(robot: mujoco.MjSpec, command_interfaces: dict[str, tuple[str, ...]]) -> SceneStore:
     store = SceneStore()
     store.ensure_env(0)
     entry = RobotEntry(
@@ -54,7 +51,7 @@ def test_a_weak_motor_spawned_into_a_compiled_scene_keeps_its_force_limit(tmp_pa
         joint_states_topic='',
         cmd_vel_topic='',
         odom_topic='',
-        command_interfaces={'drive': ('velocity',)},
+        command_interfaces=command_interfaces,
         urdf_sensors={},
         sensors=(),
     )
@@ -66,6 +63,28 @@ def test_a_weak_motor_spawned_into_a_compiled_scene_keeps_its_force_limit(tmp_pa
 
     store.add_body(0, build)
     store.recompile(0)
+    return store
+
+
+@pytest.mark.parametrize(('command_interfaces', 'speed'), [({}, 5.0), ({'drive': ()}, 5.0), ({'drive': ('velocity',)}, 0.0)])
+def test_a_wheel_without_a_command_interface_keeps_spinning(tmp_path: Path, command_interfaces: dict[str, tuple[str, ...]], speed: float):
+    robot = _wheel(tmp_path, '<limit effort="100" velocity="100"/>')
+    robot.joint('drive').armature = _armature_floor(robot.joint('drive'))
+    store = _spawn(robot, command_interfaces)
+    model = store.get_model(0)
+    data = store.get_data(0)
+    wheel = model.joint('r_drive').dofadr[0]
+    data.qvel[wheel] = 5.0
+    while data.time < 1.0:
+        mujoco.mj_step(model, data)
+    assert data.qvel[wheel] == pytest.approx(speed, abs=0.05)
+
+
+def test_a_weak_motor_spawned_into_a_compiled_scene_keeps_its_force_limit(tmp_path: Path):
+    robot = _wheel(tmp_path, '<limit effort="0.035" velocity="20"/>')
+    drive = robot.joint('drive')
+    drive.armature = _armature_floor(drive)
+    store = _spawn(robot, {'drive': ('velocity',)})
     model = store.get_model(0)
     data = store.get_data(0)
     actuator = model.actuator('r_drive_vel')

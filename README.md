@@ -244,6 +244,7 @@ The `control.py` module wires per-joint position, velocity and effort actuators 
 - Drive train: the `armature` and `frictionloss` params of a ros2_control joint, when present, set that joint's armature and friction loss. A joint without an `armature` param gets at least 0.2, or its force limit over 50 when that is smaller.
 - Effort actuator: a joint whose ros2_control command interface is `effort` gets a motor (`gaintype=FIXED 1`, no bias, force range +-the `effort` param) named `<joint>_eff`, applies the commanded effort raw and has no velocity actuator. Its position actuator holds the spawn pose with the joint's `kp` and `kd` until the first finite effort command, then its gains are zeroed in the live model.
 - Velocity actuator: `gaintype=FIXED kv=100`, `biastype=AFFINE [0, 0, -kv]` (damped velocity servo).
+- Joint without a command interface: a hinge without position limits (a caster's swivel or wheel) gets no actuator and turns freely, any other joint is held at rest by a velocity actuator.
 - No gravity compensation, as in arena_isaac and Gazebo: a payload sags against the P gain by its load over kp (under 2 mm for a sized prismatic joint), and a legged robot's feet carry its whole weight.
 - Mimic joints: a URDF `<mimic joint= multiplier= offset=>` becomes a joint equality (`follower = offset + multiplier * leader`, named `<follower>_mimic`) and the follower gets no actuator. It is published in `joint_states` like any other joint and follows the leader's command.
 

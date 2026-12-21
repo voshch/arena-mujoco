@@ -269,6 +269,12 @@ def _add_mimic(spec: mujoco.MjSpec, follower: str, leader: str, multiplier: floa
     eq.data[:2] = [offset, multiplier]
 
 
+def _turns_freely(joint: mujoco.MjsJoint) -> bool:
+    """Whether joint is a hinge without position limits."""
+    low, high = joint.range
+    return joint.type == mujoco.mjtJoint.mjJNT_HINGE and low >= high
+
+
 def _pre_compile(
     env_id: int,
     spec: mujoco.MjSpec,
@@ -288,8 +294,11 @@ def _pre_compile(
         if urdf_joint in robot_entry.mimics:
             mjcf_map[urdf_joint] = joint_mjcf
             continue
-        ifaces = robot_entry.command_interfaces.get(urdf_joint) or ('velocity',)
+        ifaces = robot_entry.command_interfaces.get(urdf_joint) or ()
         drive = robot_entry.drives.get(urdf_joint)
+        if not ifaces and drive is None and _turns_freely(joints[joint_mjcf]):
+            mjcf_map[urdf_joint] = joint_mjcf
+            continue
         add_eff = drive is not None and drive.kind == 'effort'
         add_pos = 'position' in ifaces or add_eff
         add_vel = ('velocity' in ifaces or not add_pos) and not add_eff
