@@ -190,3 +190,16 @@ def test_wheels_sliding_across_at_half_their_grip_give_way_above_half_the_weight
     _spawn(store, _urdf(tmp_path, mu=1.0, mu2=0.5, grip='1 0 0'))
     weight = float(store.get_model(0).body_mass.sum()) * 9.81
     assert _sideways_speed(store, 0.7 * weight) > 1.0
+
+
+def test_fdir1_without_a_frame_is_read_in_the_collision_frame(tmp_path: Path):
+    urdf = tmp_path / 'wheel.urdf'
+    urdf.write_text(
+        '<robot name="r"><link name="base"/><link name="wheel"><collision><origin rpy="1.5707963267948966 0 0"/>'
+        '<geometry><cylinder radius="0.127" length="0.017"/></geometry></collision></link>'
+        '<joint name="spin" type="continuous"><parent link="base"/><child link="wheel"/><axis xyz="0 1 0"/></joint>'
+        '<gazebo reference="wheel"><mu1>0.35</mu1><mu2>1.0</mu2><fdir1>0 0 1</fdir1></gazebo></robot>'
+    )
+    (wheel,) = roller_wheels(ET.parse(urdf).getroot())
+    assert np.abs(wheel.grip) == pytest.approx((1.0, 0.0, 0.0), abs=1e-6)
+    assert wheel.slip == pytest.approx(0.35)

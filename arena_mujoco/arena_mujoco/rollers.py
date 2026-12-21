@@ -74,6 +74,12 @@ def _link_rotations(root: ET.Element) -> dict[str, np.ndarray]:
     return rotations
 
 
+def _collision_rotation(root: ET.Element, link: str) -> np.ndarray:
+    """Rotation of the link's first collision frame against the link frame."""
+    element = root.find(f"link[@name='{link}']/collision/origin")
+    return _rpy_matrix('0 0 0' if element is None else element.attrib.get('rpy', '0 0 0'))
+
+
 def _vector(element: ET.Element) -> np.ndarray | None:
     raw = element.attrib.get('value') or element.text or ''
     try:
@@ -113,10 +119,13 @@ def roller_wheels(root: ET.Element) -> list[RollerWheel]:
         mu2 = _coefficient(gazebo, 'mu2')
         if along is None or mu is None or mu2 is None or min(mu, mu2) >= max(mu, mu2):
             continue
-        frame = direction.attrib.get(_GZ_EXPRESSED_IN, link)
-        if frame not in rotations:
+        frame = direction.attrib.get(_GZ_EXPRESSED_IN)
+        if frame is None:
+            to_link = _collision_rotation(root, link)
+        elif frame in rotations:
+            to_link = rotations[link].T @ rotations[frame]
+        else:
             continue
-        to_link = rotations[link].T @ rotations[frame]
         down = rotations[link].T @ np.array([0.0, 0.0, -1.0])
         grip = to_link @ along
         if mu2 > mu:
