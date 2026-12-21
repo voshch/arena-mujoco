@@ -1,4 +1,4 @@
-"""Passive rollers for wheels whose URDF declares more grip along one ground direction than across it."""
+"""Ground friction a URDF declares in its <gazebo> blocks: the coefficient of a link gripping alike both ways, passive rollers for wheels gripping more along one ground direction than across it."""
 
 from __future__ import annotations
 
@@ -187,6 +187,32 @@ def roller_layout(
     return layout
 
 
+def declared_friction(root: ET.Element) -> dict[str, float]:
+    """Links whose <gazebo> friction is the same both ways, with that coefficient."""
+    friction: dict[str, float] = {}
+    for gazebo in root.findall('gazebo'):
+        link = gazebo.attrib.get('reference')
+        mu = _coefficient(gazebo, 'mu', 'mu1')
+        mu2 = _coefficient(gazebo, 'mu2')
+        if link is not None and mu is not None and mu == mu2:
+            friction[link.replace('-', '_')] = mu
+    return friction
+
+
+def apply_friction(spec: mujoco.MjSpec, friction: dict[str, float]) -> None:
+    """Lower the colliders of each link to its declared coefficient, ahead of whatever they touch."""
+    for link, mu in friction.items():
+        body = spec.body(link)
+        if body is None:
+            continue
+        for geom in body.geoms:
+            if (geom.contype or geom.conaffinity) and mu < float(geom.friction[0]):
+                geom.friction = [mu, *list(geom.friction)[1:]]
+                geom.priority = 1
+                if mu == 0.0:
+                    geom.condim = 1
+
+
 def _wheel_radius(colliders: list[mujoco.MjsGeom]) -> float | None:
     radii = [float(geom.size[0]) for geom in colliders if geom.type in (mujoco.mjtGeom.mjGEOM_SPHERE, mujoco.mjtGeom.mjGEOM_CYLINDER)]
     if not radii or len(radii) != len(colliders):
@@ -260,4 +286,4 @@ def add_rollers(spec: mujoco.MjSpec, wheels: list[RollerWheel]) -> None:
                 spec.add_exclude(bodyname1=name, bodyname2=other)
 
 
-__all__ = ['RollerWheel', 'add_rollers', 'roller_layout', 'roller_wheels']
+__all__ = ['RollerWheel', 'add_rollers', 'apply_friction', 'declared_friction', 'roller_layout', 'roller_wheels']

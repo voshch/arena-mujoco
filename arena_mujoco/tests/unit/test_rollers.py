@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from arena_mujoco.control import _add_velocity_actuator, _joints_under
-from arena_mujoco.rollers import add_rollers, roller_wheels
+from arena_mujoco.rollers import add_rollers, apply_friction, declared_friction, roller_wheels
 from arena_mujoco.scene import SceneStore
 from arena_mujoco.services.SpawnUrdf import _attach_robot, _mujoco_compat
 
@@ -48,6 +48,7 @@ def _urdf(tmp_path: Path, mu: float = 1.0, mu2: float = 0.0, wheel_yaw: float = 
 def _spawn(store: SceneStore, urdf: Path) -> None:
     compat, _, _ = _mujoco_compat(str(urdf))
     robot = mujoco.MjSpec.from_file(compat)
+    apply_friction(robot, declared_friction(ET.parse(urdf).getroot()))
     add_rollers(robot, roller_wheels(ET.parse(urdf).getroot()))
     cache = store.asset_cache(0)
 
@@ -190,6 +191,62 @@ def test_wheels_sliding_across_at_half_their_grip_give_way_above_half_the_weight
     _spawn(store, _urdf(tmp_path, mu=1.0, mu2=0.5, grip='1 0 0'))
     weight = float(store.get_model(0).body_mass.sum()) * 9.81
     assert _sideways_speed(store, 0.7 * weight) > 1.0
+
+
+@pytest.mark.parametrize(('declared', 'slides'), [('<mu1>0</mu1><mu2>0</mu2>', True), ('<mu1>1</mu1><mu2>1</mu2>', False), ('', False)])
+def test_a_block_slides_under_a_push_only_where_declared_frictionless(store: SceneStore, tmp_path: Path, declared: str, slides: bool):
+    urdf = tmp_path / 'block.urdf'
+    urdf.write_text(
+        '<robot name="r"><link name="base_footprint"/>'
+        '<link name="base_link"><inertial><mass value="10"/><inertia ixx="0.1" iyy="0.1" izz="0.1" ixy="0" ixz="0" iyz="0"/></inertial>'
+        '<collision><origin xyz="0 0 0.05"/><geometry><box size="0.4 0.4 0.1"/></geometry></collision></link>'
+        '<joint name="base_joint" type="fixed"><parent link="base_footprint"/><child link="base_link"/></joint>'
+        f'<gazebo reference="base_link">{declared}</gazebo></robot>'
+    )
+    robot = mujoco.MjSpec.from_file(_mujoco_compat(str(urdf))[0])
+    apply_friction(robot, declared_friction(ET.parse(urdf).getroot()))
+    cache = store.asset_cache(0)
+    store.add_body(0, lambda spec: _attach_robot(spec, cache, robot, 'r_', 'base_footprint', (0.0, 0.0, 0.002), (1.0, 0.0, 0.0, 0.0), True))
+    store.recompile(0)
+    speed = abs(_sideways_speed(store, 0.3 * 10 * 9.81))
+    assert speed > 0.5 if slides else speed < 0.01
+
+
+def test_a_base_on_two_wheels_and_frictionless_casters_turns_at_the_wheel_speeds(store: SceneStore, tmp_path: Path):
+    inertia = '<inertia ixx="{0}" iyy="{0}" izz="{0}" ixy="0" ixz="0" iyz="0"/>'
+    parts = ['<robot name="r"><link name="base_link"><inertial><origin xyz="-0.2 0 0.1"/><mass value="100"/>', inertia.format(5), '</inertial></link>']
+    for name, y in (('left', 0.25), ('right', -0.25)):
+        parts += [
+            f'<link name="{name}_wheel"><inertial><mass value="2"/>{inertia.format(0.01)}</inertial>',
+            '<collision><origin rpy="1.5707963267948966 0 0"/><geometry><cylinder radius="0.08" length="0.03"/></geometry></collision></link>',
+            f'<joint name="{name}" type="continuous"><parent link="base_link"/><child link="{name}_wheel"/><origin xyz="0 {y} 0.08"/><axis xyz="0 1 0"/></joint>',
+            f'<link name="{name}_caster"><collision><geometry><sphere radius="0.04"/></geometry></collision></link>',
+            f'<joint name="{name}_caster_joint" type="fixed"><parent link="base_link"/><child link="{name}_caster"/><origin xyz="-0.45 {y} 0.04"/></joint>',
+            f'<gazebo reference="{name}_caster"><mu1>0</mu1><mu2>0</mu2></gazebo>',
+        ]
+    urdf = tmp_path / 'casters.urdf'
+    urdf.write_text(''.join([*parts, '</robot>']))
+    robot = mujoco.MjSpec.from_file(_mujoco_compat(str(urdf))[0])
+    apply_friction(robot, declared_friction(ET.parse(urdf).getroot()))
+    cache = store.asset_cache(0)
+
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        root = _attach_robot(spec, cache, robot, 'r_', 'base_link', (0.0, 0.0, 0.002), (1.0, 0.0, 0.0, 0.0), True)
+        joints = {joint.name: joint for joint in _joints_under(root)}
+        for name in ('left', 'right'):
+            _add_velocity_actuator(spec, joints[f'r_{name}'], f'{name}_vel')
+        return root
+
+    store.add_body(0, build)
+    store.recompile(0)
+    model = store.get_model(0)
+    data = store.get_data(0)
+    store.step(500)
+    data.ctrl[:] = [-3.0, 3.0]
+    store.step(1500)
+    yaw_rate = data.qvel[model.joint('r_base_link_free').dofadr[0] + 5]
+    assert yaw_rate == pytest.approx(2 * 3.0 * 0.08 / 0.5, rel=0.05)
+    assert data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number == 0
 
 
 def test_fdir1_without_a_frame_is_read_in_the_collision_frame(tmp_path: Path):
