@@ -267,10 +267,11 @@ def add_rollers(spec: mujoco.MjSpec, wheels: list[RollerWheel]) -> None:
         body.inertia = [value * (1.0 - _MASS_SHARE) for value in body.inertia]
         body.mass *= 1.0 - _MASS_SHARE
 
+        hub = (np.array(colliders[0].pos, dtype=float) @ axle) * axle
         shielded = [other.name for other in _welded(body.parent) if any(geom.contype or geom.conaffinity for geom in other.geoms)]
         for index, (origin, axis, spheres) in enumerate(roller_layout(radius, axle, down, grip)):
             name = f'{wheel.link}{_ROLLER_TAG}{index}'
-            roller = body.add_body(name=name, pos=list(origin))
+            roller = body.add_body(name=name, pos=list(origin + hub))
             joint = roller.add_joint(name=name, type=mujoco.mjtJoint.mjJNT_HINGE, axis=list(axis))
             if wheel.slip > 0.0:
                 reach = float(np.mean([size for _, size in spheres]))
@@ -323,7 +324,8 @@ def _rollers_of(model: mujoco.MjModel) -> _Rollers:
         geoms = range(int(model.body_geomadr[body]), int(model.body_geomadr[body] + model.body_geomnum[body]))
         dofs.append(dof)
         wheels.append(int(model.jnt_dofadr[model.body_jntadr[wheel]]))
-        rims.append(float(np.linalg.norm(model.body_pos[body])) / (1.0 - _CENTER_RADIUS_SHARE))
+        axle = model.jnt_axis[model.body_jntadr[wheel]]
+        rims.append(float(np.linalg.norm(model.body_pos[body] - (model.body_pos[body] @ axle) * axle)) / (1.0 - _CENTER_RADIUS_SHARE))
         friction.append(float(model.dof_frictionloss[dof]))
         damping.append(friction[-1] * float(np.mean([model.geom_size[geom, 0] for geom in geoms])) / _SLIDE_SPEED)
     return _Rollers(np.array(dofs, dtype=int), np.array(wheels, dtype=int), np.array(rims), np.array(friction), np.array(damping))
