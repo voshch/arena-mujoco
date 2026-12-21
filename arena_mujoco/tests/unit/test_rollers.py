@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from arena_mujoco.control import _add_velocity_actuator, _joints_under
-from arena_mujoco.rollers import add_rollers, apply_friction, declared_friction, roller_wheels
+from arena_mujoco.rollers import add_rollers, apply_friction, declared_friction, roller_wheels, switch_rollers
 from arena_mujoco.scene import SceneStore
 from arena_mujoco.services.SpawnUrdf import _attach_robot, _mujoco_compat
 
@@ -63,6 +63,13 @@ def _spawn(store: SceneStore, urdf: Path) -> None:
     store.recompile(0)
 
 
+def _step(store: SceneStore, n: int) -> None:
+    """Advance env 0 n physics steps, switching the rollers every ten steps as the control tick of the server does."""
+    for done in range(0, n, 10):
+        switch_rollers(store.get_model(0), store.get_data(0))
+        store.step(min(10, n - done))
+
+
 def _floor(spec: mujoco.MjSpec) -> mujoco.MjsBody:
     body = spec.worldbody.add_body(name='floor')
     body.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0.0, 0.0, 0.05])
@@ -79,16 +86,16 @@ def _drive(store: SceneStore, vx: float, vy: float, wz: float) -> np.ndarray:
         'back_left': (vx + vy - _REACH * wz) / _RADIUS,
         'back_right': (vx - vy + _REACH * wz) / _RADIUS,
     }
-    store.step(250)
+    _step(store, 250)
     for name, speed in speeds.items():
         data.ctrl[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f'{name}_vel')] = speed
-    store.step(500)
+    _step(store, 500)
     free = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'r_base_footprint_free')
     qadr = int(model.jnt_qposadr[free])
     vadr = int(model.jnt_dofadr[free])
     twists = []
     for _ in range(1000):
-        store.step(1)
+        _step(store, 1)
         rotation = np.zeros(9)
         mujoco.mju_quat2Mat(rotation, data.qpos[qadr + 3 : qadr + 7])
         linear = rotation.reshape(3, 3).T @ data.qvel[vadr : vadr + 3]
@@ -152,6 +159,13 @@ def test_grip_across_fdir1_turns_the_roller_axis_a_quarter(tmp_path: Path):
         assert abs(b.grip[2]) < 1e-6
 
 
+def test_a_skid_steer_base_turns_at_one_share_of_its_wheel_speeds_on_a_gentle_curve_and_in_place(store: SceneStore, tmp_path: Path):
+    _spawn(store, _urdf(tmp_path, mu=1.0, mu2=0.5, grip='1 0 0'))
+    in_place = _drive(store, 0.0, 0.0, 0.6)[2] / 0.6
+    gentle = _drive(store, 0.5, 0.0, 0.15)[2] / 0.15
+    assert gentle == pytest.approx(in_place, rel=0.05)
+
+
 def test_wheels_turned_on_their_mount_still_strafe(store: SceneStore, tmp_path: Path):
     _spawn(store, _urdf(tmp_path, wheel_yaw=np.pi))
     assert _drive(store, 0.0, -0.5, 0.0) == pytest.approx((0.0, -0.5, 0.0), abs=0.02)
@@ -168,13 +182,13 @@ def test_rollers_leave_the_robot_mass_unchanged(store: SceneStore, tmp_path: Pat
 def _sideways_speed(store: SceneStore, force: float) -> float:
     model = store.get_model(0)
     data = store.get_data(0)
-    store.step(250)
+    _step(store, 250)
     data.xfrc_applied[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'r_base_link'), 1] = force
-    store.step(500)
+    _step(store, 500)
     vadr = int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'r_base_footprint_free')])
     speeds = []
     for _ in range(500):
-        store.step(1)
+        _step(store, 1)
         speeds.append(data.qvel[vadr + 1])
     return float(np.mean(speeds))
 
