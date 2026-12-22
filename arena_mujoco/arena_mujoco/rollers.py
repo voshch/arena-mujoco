@@ -1,4 +1,4 @@
-"""Passive rollers for wheels whose URDF declares grip along one ground direction only."""
+"""Ground friction a URDF declares in its <gazebo> blocks: the coefficient of a link gripping alike both ways, passive rollers for wheels gripping more along one ground direction than across it, holding while their wheel stands and giving way in proportion while it rolls."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
+from arena_mujoco import hooks
+from arena_mujoco.context import get_scene_store
+
 _GZ_EXPRESSED_IN = '{http://gazebosim.org/schema}expressed_in'
 
 _ROLLERS = 12
@@ -17,18 +20,22 @@ _SPHERES = 2
 _CENTER_RADIUS_SHARE = 0.28
 _MASS_SHARE = 0.25
 _SLIP_RATIO = 0.1
+_ROLLER_TAG = '_roller_'
+_ROLLING_SPEED = 0.05
+_SLIDE_SPEED = 0.3
 
 _logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class RollerWheel:
-    """A wheel link gripping only along `grip`, both vectors in the link frame at zero joint angles."""
+    """A wheel link gripping along `grip` and across it at `slip` of that grip, both vectors in the link frame at zero joint angles."""
 
     link: str
     grip: tuple[float, float, float]
     down: tuple[float, float, float]
     friction: float
+    slip: float = 0.0
 
 
 def _rpy_matrix(rpy: str) -> np.ndarray:
@@ -73,6 +80,12 @@ def _link_rotations(root: ET.Element) -> dict[str, np.ndarray]:
     return rotations
 
 
+def _collision_rotation(root: ET.Element, link: str) -> np.ndarray:
+    """Rotation of the link's first collision frame against the link frame."""
+    element = root.find(f"link[@name='{link}']/collision/origin")
+    return _rpy_matrix('0 0 0' if element is None else element.attrib.get('rpy', '0 0 0'))
+
+
 def _vector(element: ET.Element) -> np.ndarray | None:
     raw = element.attrib.get('value') or element.text or ''
     try:
@@ -97,7 +110,7 @@ def _coefficient(gazebo: ET.Element, *tags: str) -> float | None:
 
 
 def roller_wheels(root: ET.Element) -> list[RollerWheel]:
-    """Links whose <gazebo> friction grips along fdir1 and slides across it at a tenth or less, or the reverse."""
+    """Links whose <gazebo> friction grips more along fdir1 than across it, or the reverse, sliding freely across at a tenth or less."""
     rotations = _link_rotations(root)
     wheels: list[RollerWheel] = []
     for gazebo in root.findall('gazebo'):
@@ -110,12 +123,15 @@ def roller_wheels(root: ET.Element) -> list[RollerWheel]:
         along = _vector(direction)
         mu = _coefficient(gazebo, 'mu', 'mu1')
         mu2 = _coefficient(gazebo, 'mu2')
-        if along is None or mu is None or mu2 is None or max(mu, mu2) <= 0.0 or min(mu, mu2) > _SLIP_RATIO * max(mu, mu2):
+        if along is None or mu is None or mu2 is None or min(mu, mu2) >= max(mu, mu2):
             continue
-        frame = direction.attrib.get(_GZ_EXPRESSED_IN, link)
-        if frame not in rotations:
+        frame = direction.attrib.get(_GZ_EXPRESSED_IN)
+        if frame is None:
+            to_link = _collision_rotation(root, link)
+        elif frame in rotations:
+            to_link = rotations[link].T @ rotations[frame]
+        else:
             continue
-        to_link = rotations[link].T @ rotations[frame]
         down = rotations[link].T @ np.array([0.0, 0.0, -1.0])
         grip = to_link @ along
         if mu2 > mu:
@@ -126,6 +142,7 @@ def roller_wheels(root: ET.Element) -> list[RollerWheel]:
                 grip=(float(grip[0]), float(grip[1]), float(grip[2])),
                 down=(float(down[0]), float(down[1]), float(down[2])),
                 friction=max(mu, mu2),
+                slip=0.0 if min(mu, mu2) <= _SLIP_RATIO * max(mu, mu2) else min(mu, mu2) / max(mu, mu2),
             )
         )
     return wheels
@@ -176,6 +193,32 @@ def roller_layout(
     return layout
 
 
+def declared_friction(root: ET.Element) -> dict[str, float]:
+    """Links whose <gazebo> friction is the same both ways, with that coefficient."""
+    friction: dict[str, float] = {}
+    for gazebo in root.findall('gazebo'):
+        link = gazebo.attrib.get('reference')
+        mu = _coefficient(gazebo, 'mu', 'mu1')
+        mu2 = _coefficient(gazebo, 'mu2')
+        if link is not None and mu is not None and mu == mu2:
+            friction[link.replace('-', '_')] = mu
+    return friction
+
+
+def apply_friction(spec: mujoco.MjSpec, friction: dict[str, float]) -> None:
+    """Lower the colliders of each link to its declared coefficient, ahead of whatever they touch."""
+    for link, mu in friction.items():
+        body = spec.body(link)
+        if body is None:
+            continue
+        for geom in body.geoms:
+            if (geom.contype or geom.conaffinity) and mu < float(geom.friction[0]):
+                geom.friction = [mu, *list(geom.friction)[1:]]
+                geom.priority = 1
+                if mu == 0.0:
+                    geom.condim = 1
+
+
 def _wheel_radius(colliders: list[mujoco.MjsGeom]) -> float | None:
     radii = [float(geom.size[0]) for geom in colliders if geom.type in (mujoco.mjtGeom.mjGEOM_SPHERE, mujoco.mjtGeom.mjGEOM_CYLINDER)]
     if not radii or len(radii) != len(colliders):
@@ -198,7 +241,8 @@ def _welded(body: mujoco.MjsBody) -> list[mujoco.MjsBody]:
 
 
 def add_rollers(spec: mujoco.MjSpec, wheels: list[RollerWheel]) -> None:
-    """Replace each wheel's own collision by free-spinning rollers around its rim."""
+    """Replace each wheel's own collision by rollers around its rim, turning against `slip` of the wheel's grip at an even share of the robot's weight, with the wheel's mass across them."""
+    weight = sum(body.mass for body in spec.bodies) * abs(float(spec.option.gravity[2])) / max(len(wheels), 1)
     for wheel in wheels:
         body = spec.body(wheel.link)
         if body is None or len(body.joints) != 1 or body.joints[0].type != mujoco.mjtJoint.mjJNT_HINGE:
@@ -217,16 +261,22 @@ def add_rollers(spec: mujoco.MjSpec, wheels: list[RollerWheel]) -> None:
         for geom in colliders:
             geom.contype = 0
             geom.conaffinity = 0
+        wheel_mass = body.mass
         roller_mass = body.mass * _MASS_SHARE / _ROLLERS
         body.fullinertia = [value * (1.0 - _MASS_SHARE) for value in body.fullinertia]
         body.inertia = [value * (1.0 - _MASS_SHARE) for value in body.inertia]
         body.mass *= 1.0 - _MASS_SHARE
 
+        hub = (np.array(colliders[0].pos, dtype=float) @ axle) * axle
         shielded = [other.name for other in _welded(body.parent) if any(geom.contype or geom.conaffinity for geom in other.geoms)]
         for index, (origin, axis, spheres) in enumerate(roller_layout(radius, axle, down, grip)):
-            name = f'{wheel.link}_roller_{index}'
-            roller = body.add_body(name=name, pos=list(origin))
-            roller.add_joint(name=name, type=mujoco.mjtJoint.mjJNT_HINGE, axis=list(axis))
+            name = f'{wheel.link}{_ROLLER_TAG}{index}'
+            roller = body.add_body(name=name, pos=list(origin + hub))
+            joint = roller.add_joint(name=name, type=mujoco.mjtJoint.mjJNT_HINGE, axis=list(axis))
+            if wheel.slip > 0.0:
+                reach = float(np.mean([size for _, size in spheres]))
+                joint.frictionloss = wheel.slip * wheel.friction * weight * reach
+                joint.armature = wheel_mass * reach**2
             for offset, sphere_radius in spheres:
                 roller.add_geom(
                     type=mujoco.mjtGeom.mjGEOM_SPHERE,
@@ -243,4 +293,70 @@ def add_rollers(spec: mujoco.MjSpec, wheels: list[RollerWheel]) -> None:
                 spec.add_exclude(bodyname1=name, bodyname2=other)
 
 
-__all__ = ['RollerWheel', 'add_rollers', 'roller_layout', 'roller_wheels']
+@dataclass(frozen=True)
+class _Rollers:
+    """Roller hinges that resist sliding, with their wheel's hinge, its rim radius and the resistance each holds standing and rolling."""
+
+    dofs: np.ndarray
+    wheels: np.ndarray
+    rims: np.ndarray
+    friction: np.ndarray
+    damping: np.ndarray
+
+
+_tracked: dict[int, tuple[mujoco.MjModel, _Rollers]] = {}
+
+
+def _rollers_of(model: mujoco.MjModel) -> _Rollers:
+    dofs: list[int] = []
+    wheels: list[int] = []
+    rims: list[float] = []
+    friction: list[float] = []
+    damping: list[float] = []
+    for joint in range(model.njnt):
+        dof = int(model.jnt_dofadr[joint])
+        if _ROLLER_TAG not in (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint) or '') or model.dof_frictionloss[dof] <= 0.0:
+            continue
+        body = int(model.jnt_bodyid[joint])
+        wheel = int(model.body_parentid[body])
+        if model.body_jntnum[wheel] != 1:
+            continue
+        geoms = range(int(model.body_geomadr[body]), int(model.body_geomadr[body] + model.body_geomnum[body]))
+        dofs.append(dof)
+        wheels.append(int(model.jnt_dofadr[model.body_jntadr[wheel]]))
+        axle = model.jnt_axis[model.body_jntadr[wheel]]
+        rims.append(float(np.linalg.norm(model.body_pos[body] - (model.body_pos[body] @ axle) * axle)) / (1.0 - _CENTER_RADIUS_SHARE))
+        friction.append(float(model.dof_frictionloss[dof]))
+        damping.append(friction[-1] * float(np.mean([model.geom_size[geom, 0] for geom in geoms])) / _SLIDE_SPEED)
+    return _Rollers(np.array(dofs, dtype=int), np.array(wheels, dtype=int), np.array(rims), np.array(friction), np.array(damping))
+
+
+def switch_rollers(model: mujoco.MjModel, data: mujoco.MjData, env_id: int = 0) -> None:
+    """Hold each roller at its declared friction while its wheel stands, and once the wheel rolls resist sliding in proportion to the sliding speed instead, up to that friction."""
+    tracked = _tracked.get(env_id)
+    if tracked is None or tracked[0] is not model:
+        tracked = _tracked[env_id] = (model, _rollers_of(model))
+    rollers = tracked[1]
+    if not rollers.dofs.size:
+        return
+    rolling = np.minimum(1.0, np.abs(data.qvel[rollers.wheels]) * rollers.rims / _ROLLING_SPEED)
+    model.dof_frictionloss[rollers.dofs] = rollers.friction * (1.0 - rolling)
+    capped = np.minimum(rollers.damping, rollers.friction / np.maximum(np.abs(data.qvel[rollers.dofs]), 1e-9))
+    model.dof_damping[rollers.dofs] = capped * rolling
+
+
+def _pump() -> None:
+    store = get_scene_store()
+    envs = store.env_ids()
+    for env_id in [env_id for env_id in _tracked if env_id not in envs]:
+        del _tracked[env_id]
+    for env_id in envs:
+        model, data = store.get_model(env_id), store.get_data(env_id)
+        if model is not None and data is not None:
+            switch_rollers(model, data, env_id)
+
+
+hooks.register_pump(_pump)
+
+
+__all__ = ['RollerWheel', 'add_rollers', 'apply_friction', 'declared_friction', 'roller_layout', 'roller_wheels', 'switch_rollers']

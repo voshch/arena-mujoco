@@ -16,7 +16,7 @@ from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
 from arena_mujoco.drives import JointDrive, joint_drives
 from arena_mujoco.mesh_mat import MeshPart, mesh_parts, part_material
-from arena_mujoco.rollers import add_rollers, roller_wheels
+from arena_mujoco.rollers import add_rollers, apply_friction, declared_friction, roller_wheels
 from arena_mujoco.scene import AssetCache, RejectedBodies, sanitize_id
 
 from .utils import Service
@@ -418,7 +418,9 @@ def _spawn_urdf_cb(
         _apply_drive_train(joint, drives.get(joint.name))
 
     joint_names = tuple(joint.name for joint in robot_spec.joints if joint.name)
-    add_rollers(robot_spec, roller_wheels(ET.parse(request.urdf_path).getroot()))
+    urdf_root = ET.parse(request.urdf_path).getroot()
+    apply_friction(robot_spec, declared_friction(urdf_root))
+    add_rollers(robot_spec, roller_wheels(urdf_root))
     _exclude_self_contacts(robot_spec)
 
     prefix = f'{sanitize_id(request.name)}_'
