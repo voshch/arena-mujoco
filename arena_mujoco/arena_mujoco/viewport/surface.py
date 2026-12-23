@@ -57,9 +57,9 @@ def _pose(msg: geometry_msgs.msg.Pose) -> Pose:
 
 
 class Viewport:
-    """Free camera over env_id, driven through the viewport contract and mirrored onto the passive viewer while one is open."""
+    """Free camera over env_id, driven through the viewport contract and mirrored onto the passive viewer while one is open. Another simulator holds the contract when it is not `served`."""
 
-    def __init__(self, node: rclpy.node.Node, store: SceneStore, env_id: int, viewer: Callable[[], mujoco.viewer.Handle | None]) -> None:
+    def __init__(self, node: rclpy.node.Node, store: SceneStore, env_id: int, viewer: Callable[[], mujoco.viewer.Handle | None], served: bool = True) -> None:
         self._node = node
         self._store = store
         self._env_id = env_id
@@ -77,6 +77,9 @@ class Viewport:
         self._tf_listener: tf2_ros.TransformListener | None = None
         self._warned_entity = ''
         self._pose_due = 0.0
+        self._pose_pub = node.create_publisher(geometry_msgs.msg.PoseStamped, f'{NAMESPACE}/camera_pose', 10) if served else None
+        if not served:
+            return
 
         node.create_service(ViewportSetView, f'{NAMESPACE}/set_view', self._cb_set_view)
         node.create_service(ViewportSetReferenceFrame, f'{NAMESPACE}/set_reference_frame', self._cb_set_reference_frame)
@@ -84,7 +87,6 @@ class Viewport:
         node.create_service(ViewportSetCutaway, f'{NAMESPACE}/set_cutaway', self._cb_set_cutaway)
         node.create_service(ViewportCapture, f'{NAMESPACE}/capture', self._cb_capture, callback_group=MutuallyExclusiveCallbackGroup())  # pyright: ignore[reportArgumentType]
         node.create_subscription(ViewportView, f'{NAMESPACE}/cmd_view', self._cb_cmd_view, STREAM_QOS)
-        self._pose_pub = node.create_publisher(geometry_msgs.msg.PoseStamped, f'{NAMESPACE}/camera_pose', 10)
 
     @property
     def eye(self) -> tuple[float, float, float]:
@@ -267,7 +269,7 @@ class Viewport:
             self._pose = seen
 
         now = time.monotonic()
-        if now < self._pose_due:
+        if self._pose_pub is None or now < self._pose_due:
             return
         self._pose_due = now + _POSE_PERIOD_S
         msg = geometry_msgs.msg.PoseStamped()

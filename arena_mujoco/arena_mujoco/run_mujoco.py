@@ -76,7 +76,7 @@ def _arg_str(name: str, default: str) -> str:
 class MujocoController(SceneNode):
     """ROS 2 node that exposes MuJoCo simulation control services."""
 
-    def __init__(self, scene_store: SceneStore, headless: bool = False) -> None:
+    def __init__(self, scene_store: SceneStore, headless: bool = False, viewport: bool = True) -> None:
         super().__init__(scene_store)
 
         self._paused = False
@@ -116,7 +116,7 @@ class MujocoController(SceneNode):
             qos_profile=SERVICE_QOS,
         )
         self._clock_pub = self.create_publisher(rosgraph_msgs.msg.Clock, '/clock', 10)
-        self._viewport = Viewport(self, scene_store, _VIEWER_ENV, lambda: self._viewer)
+        self._viewport = Viewport(self, scene_store, _VIEWER_ENV, lambda: self._viewer, served=viewport)
         self._steps_per_tick = scene_store.rates.steps_per_tick
         self._timer = self.create_timer(scene_store.rates.ros, self._tick)
         self._step_socket = serve(socket_path(), OnExecutor(self, self._step_n), self.get_logger().error) if enabled() else None
@@ -320,7 +320,7 @@ def main(args: list[str] | None = None) -> None:
         hooks.clear()
         controller = RenderController(scene_store)
     else:
-        controller = MujocoController(scene_store, headless=headless)
+        controller = MujocoController(scene_store, headless=headless, viewport=_arg_bool('--viewport', True))
     hooks.set_node(controller)
     arena_mujoco.sensors.install_sensor_hooks()
 

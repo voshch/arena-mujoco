@@ -57,6 +57,8 @@ def _server(context: launch.LaunchContext) -> list[launch.Action]:
                 headless,
                 '--render_only',
                 LaunchConfiguration('render_only'),
+                '--viewport',
+                LaunchConfiguration('viewport'),
                 *(['--viewport.resolution', resolution] if resolution else []),
             ],
             output='screen',
@@ -79,6 +81,12 @@ def generate_launch_description():
         name='headless',
         default_value='False',
         description='Run the MuJoCo server without its viewer window.',
+    )
+
+    LaunchArgument(
+        name='viewport',
+        default_value='true',
+        description='Serve the camera under /arena/viewport, false while another simulator\'s window does.',
     )
 
     LaunchArgument(
