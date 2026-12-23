@@ -5,7 +5,8 @@ import pytest
 
 from arena_mujoco.control import _add_velocity_actuator, _pre_compile
 from arena_mujoco.scene import SceneStore
-from arena_mujoco.services.SpawnUrdf import RobotEntry, _armature_floor, _attach_robot, _mujoco_compat
+from arena_mujoco.drives import JointDrive
+from arena_mujoco.services.SpawnUrdf import RobotEntry, _apply_drive_train, _armature_floor, _attach_robot, _mujoco_compat
 
 _INERTIAL = '<inertial><mass value="0.03"/><inertia ixx="4e-06" iyy="4e-06" izz="7e-06" ixy="0" ixz="0" iyz="0"/></inertial>'
 
@@ -21,6 +22,13 @@ def _wheel(tmp_path: Path, limit: str) -> mujoco.MjSpec:
 def test_the_armature_floor_leaves_a_weak_motor_room_to_accelerate(tmp_path: Path, limit: str, floor: float):
     robot = _wheel(tmp_path, limit)
     assert _armature_floor(robot.joint('drive')) == pytest.approx(floor)
+
+
+@pytest.mark.parametrize(('drive', 'armature', 'floored'), [(None, 0.2, False), (JointDrive(100.0, 5.0, 100.0, 'position'), 0.2, True), (JointDrive(100.0, 5.0, 100.0, 'position', armature=0.01), 0.01, False)])
+def test_only_a_driven_joint_without_authored_armature_reports_the_floor(tmp_path: Path, drive: JointDrive | None, armature: float, floored: bool):
+    joint = _wheel(tmp_path, '<limit effort="100" velocity="10"/>').joint('drive')
+    assert _apply_drive_train(joint, drive) is floored
+    assert joint.armature == pytest.approx(armature)
 
 
 def test_a_velocity_servo_on_a_35_mnm_motor_spins_its_wheel_up_within_a_second(tmp_path: Path):

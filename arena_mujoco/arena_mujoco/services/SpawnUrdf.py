@@ -351,14 +351,15 @@ def _armature_floor(joint: mujoco.MjsJoint) -> float:
     return min(_JOINT_ARMATURE, max(abs(low), abs(high)) / _MIN_JOINT_ACCELERATION)
 
 
-def _apply_drive_train(joint: mujoco.MjsJoint, drive: JointDrive | None) -> None:
-    """Give joint its drive's authored armature and friction loss, else at least the armature floor."""
+def _apply_drive_train(joint: mujoco.MjsJoint, drive: JointDrive | None) -> bool:
+    """Give joint its drive's authored armature and friction loss, else at least the armature floor, True when a position-driven joint fell back to the floor."""
     if drive is not None and drive.armature is not None:
         joint.armature = drive.armature
     else:
         joint.armature = max(joint.armature, _armature_floor(joint))
     if drive is not None and drive.frictionloss is not None:
         joint.frictionloss = drive.frictionloss
+    return drive is not None and drive.armature is None
 
 
 def _pose_to_mujoco(
@@ -414,8 +415,9 @@ def _spawn_urdf_cb(
     _apply_mesh_parts(robot_spec)
 
     drives = joint_drives(request.urdf_path)
-    for joint in robot_spec.joints:
-        _apply_drive_train(joint, drives.get(joint.name))
+    floored = [joint.name for joint in robot_spec.joints if _apply_drive_train(joint, drives.get(joint.name))]
+    if floored:
+        hooks.get_node().get_logger().warning(f'robot {request.name!r}: {len(floored)} position-driven joints have no authored armature and use the floor of at most {_JOINT_ARMATURE} kg m2: {", ".join(floored)}')
 
     joint_names = tuple(joint.name for joint in robot_spec.joints if joint.name)
     urdf_root = ET.parse(request.urdf_path).getroot()
