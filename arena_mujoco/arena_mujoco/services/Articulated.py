@@ -12,7 +12,7 @@ from arena_mujoco_msgs.srv import DriveArticulated, SpawnArticulated
 
 from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
-from arena_mujoco.mesh_mat import add_mesh_geoms, add_visual_geoms, prepare_hulls
+from arena_mujoco.mesh_mat import add_mesh_geoms, add_visual_geoms
 from arena_mujoco.scene import AssetCache, sanitize_id
 
 from .utils import Service
@@ -82,8 +82,8 @@ def _add_link(spec: mujoco.MjSpec, cache: AssetCache, root: str, parent: mujoco.
     body.ipos = [link.center.x, link.center.y, link.center.z]
     body.inertia = [link.moments.x, link.moments.y, link.moments.z]
     if link.mesh_path:
-        add_mesh_geoms(spec, cache, body, link.mesh_path, scale)
-        add_visual_geoms(spec, cache, body, root, [(visual.name, visual.mesh_path) for visual in link.visuals], scale)
+        add_mesh_geoms(spec, cache, body, link.mesh_path, scale, list(link.colliders))
+        add_visual_geoms(spec, cache, body, root, [(visual.name, visual.mesh_path) for visual in link.visuals], scale, solid=not link.colliders)
     if link.has_material:
         for geom in body.geoms:
             geom.friction = [link.dynamic_friction, geom.friction[1], geom.friction[2]]
@@ -195,7 +195,6 @@ def _spawn_articulated_cb(request: SpawnArticulated.Request, response: SpawnArti
     if (env_id, key) in _objects or not request.links:
         response.ret = False
         return response
-    prepare_hulls([path for link in request.links for path in (link.mesh_path, *(visual.mesh_path for visual in link.visuals)) if path])
     obj = _Object(bodies=[])
     try:
         store.add_body(env_id, lambda spec: _build(spec, store.asset_cache(env_id), request, obj))

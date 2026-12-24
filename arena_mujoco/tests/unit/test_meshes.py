@@ -1,15 +1,17 @@
+import itertools
 from pathlib import Path
 
 import mujoco
 import numpy as np
 import pytest
 import trimesh
+from arena_assets import hulls
 from arena_mujoco_msgs.msg import Material, Prim, Scale
 from arena_mujoco_msgs.srv import EditPrims
 from geometry_msgs.msg import Point, Pose, Vector3
 from PIL import Image
 
-from arena_mujoco.mesh_mat import COLLISION_GROUP, add_box_body, add_hull_geoms, add_mesh_body, collision_hulls, ensure_material, mesh_parts, scale_body
+from arena_mujoco.mesh_mat import COLLISION_GROUP, add_box_body, add_hull_geoms, add_mesh_body, collision_pieces, ensure_material, mesh_parts, scale_body
 from arena_mujoco.scene import RejectedBodies, SceneStore
 from arena_mujoco.sensors.laser import cast_rays
 from arena_mujoco.services.SpawnUrdf import _attach_robot
@@ -125,22 +127,21 @@ def _crate(name: str, top: float):
     return build
 
 
-def _hull_bounds(path: Path) -> np.ndarray:
-    return np.array([trimesh.load(file).bounds for file in collision_hulls(str(path))])
+@pytest.fixture(autouse=True)
+def _data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('ARENA_DATA_DIR', str(tmp_path / 'data'))
 
 
-def test_separate_convex_parts_collide_as_they_are(tmp_path: Path):
-    boxes = _shelf_boards(back=True)
-    path = tmp_path / 'shelf.glb'
-    trimesh.Scene(boxes).export(str(path))
-    bounds = _hull_bounds(path)
-    assert sorted(bounds.round(4).tolist()) == sorted(np.array([box.bounds for box in boxes]).round(4).tolist())
+def _cut(path: Path | str) -> tuple[np.ndarray, ...]:
+    hulls.store(Path(path), hulls.Shape.EXACT)
+    return collision_pieces(str(path))
 
 
 @pytest.mark.parametrize('joined', [False, True])
 def test_loose_crates_rest_on_every_board(store: SceneStore, tmp_path: Path, joined: bool):
     path = tmp_path / 'shelf.glb'
     trimesh.Scene([_joined_shelf()] if joined else _shelf_boards(back=False)).export(str(path))
+    _cut(path)
     cache = store.asset_cache(0)
     store.add_body(0, lambda spec: add_mesh_body(spec, cache, 'shelf', (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), str(path)))
     for index, top in enumerate(_BOARD_TOPS):
@@ -157,10 +158,11 @@ def test_part_with_a_missing_side_is_solid_and_one_with_a_missing_top_is_hollow(
     for name, gone, x in (('cupboard', (1.0, 0.0, 0.0), 0.0), ('bin', (0.0, 0.0, 1.0), 2.0)):
         path = tmp_path / f'{name}.glb'
         trimesh.Trimesh(box.vertices, box.faces[box.face_normals @ gone < 0.5]).export(str(path))
+        pieces = _cut(path)
         store.add_body(0, lambda spec, name=name, x=x, path=path: add_mesh_body(spec, cache, name, (x, 0.0, 0.25), (1.0, 0.0, 0.0, 0.0), str(path)))
         store.add_body(0, _ball(f'{name}_ball', (x, 0.0, 0.7)))
         if name == 'cupboard':
-            assert len(collision_hulls(str(path))) == 1
+            assert len(pieces) == 1
     store.add_body(0, _floor)
     store.recompile(0)
     store.step(1000)
@@ -173,26 +175,18 @@ def test_flat_part_gets_a_thickness_and_a_needle_is_left_out(store: SceneStore, 
     needle = trimesh.Trimesh([[0, 2, 0], [0.5, 2, 0.5], [1, 2.00001, 1]], [[0, 1, 2]], process=False)
     path = tmp_path / 'sheet.glb'
     trimesh.Scene([sheet, needle]).export(str(path))
-    ((low, high),) = _hull_bounds(path)
+    (piece,) = _cut(path)
+    low, high = piece.min(axis=0), piece.max(axis=0)
     assert (low[2], high[2]) == pytest.approx((0.496, 0.5), abs=1e-4)
     cache = store.asset_cache(0)
     store.add_body(0, lambda spec: add_mesh_body(spec, cache, 'sheet', (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), str(path)))
     store.recompile(0)
 
 
-def test_parts_beyond_the_hull_limit_are_joined(tmp_path: Path):
-    path = tmp_path / 'fence.glb'
-    trimesh.Scene([trimesh.creation.box(bounds=[[0.1 * i, 0.0, 0.0], [0.1 * i + 0.05, 0.05, 1.0]]) for i in range(150)]).export(str(path))
-    bounds = _hull_bounds(path)
-    assert len(bounds) == 128
-    assert bounds.min() == pytest.approx(0.0, abs=1e-4)
-    assert bounds[:, 1, 0].max() == pytest.approx(14.95, abs=1e-3)
-
-
 def test_mesh_body_shows_its_materials_and_collides_as_convex_pieces(store: SceneStore, tmp_path: Path):
     path = _two_material_glb(tmp_path)
-    hulls = collision_hulls(path)
-    assert len(hulls) >= 3
+    pieces = _cut(path)
+    assert len(pieces) >= 3
     cache = store.asset_cache(0)
     store.add_body(0, lambda spec: add_mesh_body(spec, cache, 'table', (2.0, 0.0, 0.05), (1.0, 0.0, 0.0, 0.0), path))
     store.add_body(0, lambda spec: add_mesh_body(spec, cache, 'table_2', (5.0, 0.0, 0.05), (1.0, 0.0, 0.0, 0.0), path))
@@ -204,8 +198,8 @@ def test_mesh_body_shows_its_materials_and_collides_as_convex_pieces(store: Scen
     meshes = np.flatnonzero(model.geom_type == mujoco.mjtGeom.mjGEOM_MESH)
     visuals = meshes[model.geom_group[meshes] == 0]
     colliders = meshes[model.geom_group[meshes] == COLLISION_GROUP]
-    assert (len(visuals), len(colliders)) == (4, 2 * len(hulls))
-    assert model.nmesh == 2 + len(hulls)
+    assert (len(visuals), len(colliders)) == (4, 2 * len(pieces))
+    assert model.nmesh == 2 + len(pieces)
     assert not model.geom_contype[visuals].any()
     assert not model.geom_conaffinity[visuals].any()
     assert model.geom_contype[colliders].all()
@@ -217,6 +211,40 @@ def test_mesh_body_shows_its_materials_and_collides_as_convex_pieces(store: Scen
     assert store.get_body_pose(0, 'below')[0] == pytest.approx((2.0, 0.0, 0.05), abs=0.01)
 
 
+def test_a_mesh_nobody_cut_collides_as_its_hull(tmp_path: Path):
+    path = _two_material_glb(tmp_path)
+    (piece,) = collision_pieces(path)
+    assert np.ptp(piece, axis=0) == pytest.approx((1.0, 1.0, 0.6), abs=1e-3)
+
+
+def test_a_body_collides_as_its_collider_and_not_as_its_meshes(store: SceneStore, tmp_path: Path):
+    path, collider = _two_material_glb(tmp_path), tmp_path / 'table.collider.obj'
+    trimesh.creation.box(bounds=[[-0.5, -0.5, 0.0], [0.5, 0.5, 2.0]]).export(str(collider))
+    cache = store.asset_cache(0)
+    store.add_body(0, lambda spec: add_mesh_body(spec, cache, 'table', (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), path, visuals=[('more', path)], colliders=[str(collider)]))
+    store.add_body(0, _ball('on_top', (0.0, 0.0, 2.3)))
+    store.recompile(0)
+    model = store.get_model(0)
+    assert np.count_nonzero(model.geom_group == COLLISION_GROUP) == 1
+    store.step(500)
+    assert store.get_body_pose(0, 'on_top')[0][2] == pytest.approx(2.05, abs=0.01)
+
+
+@pytest.mark.parametrize('scale', [(-1.0, 1.0, 1.0), (4.0, 0.5, 1.0)])
+def test_pieces_follow_a_mirrored_and_a_stretched_body(store: SceneStore, tmp_path: Path, scale: tuple[float, float, float]):
+    path = tmp_path / 'step.glb'
+    trimesh.Scene([trimesh.creation.box(bounds=[[0.0, 0.0, 0.0], [1.0, 1.0, 0.2]]), trimesh.creation.box(bounds=[[0.0, 0.0, 0.2], [0.3, 1.0, 1.0]])]).export(str(path))
+    _cut(path)
+    cache = store.asset_cache(0)
+    store.add_body(0, lambda spec: add_mesh_body(spec, cache, 'step', (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), str(path), scale))
+    store.add_body(0, _ball('high', (0.15 * scale[0], 0.5 * scale[1], 1.3)))
+    store.add_body(0, _ball('low', (0.65 * scale[0], 0.5 * scale[1], 0.5)))
+    store.recompile(0)
+    store.step(500)
+    assert store.get_body_pose(0, 'high')[0][2] == pytest.approx(1.05, abs=0.01)
+    assert store.get_body_pose(0, 'low')[0][2] == pytest.approx(0.25, abs=0.01)
+
+
 def test_rays_pass_through_colliders(store: SceneStore, tmp_path: Path):
     crate = tmp_path / 'crate.obj'
     trimesh.creation.box(extents=(1.0, 1.0, 1.0)).export(str(crate))
@@ -224,7 +252,7 @@ def test_rays_pass_through_colliders(store: SceneStore, tmp_path: Path):
 
     def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
         body = spec.worldbody.add_body(name='crate', pos=[2.0, 0.0, 0.5])
-        add_hull_geoms(spec, cache, body, [str(crate)])
+        add_hull_geoms(spec, cache, body, collision_pieces(str(crate)))
         spec.worldbody.add_body(name='eye', pos=[0.0, 0.0, 0.5]).add_site(name='lidar')
         return body
 
@@ -286,6 +314,17 @@ def test_stl_beyond_the_native_face_limit_is_converted(tmp_path: Path):
     assert part.file.endswith('.obj')
     assert part.rgba is None
     assert 1000 < Path(part.file).read_text().count('\nf ') < 200_000
+
+
+def test_a_mesh_with_a_piece_mujoco_refuses_collides_as_its_hull(store: SceneStore, tmp_path: Path):
+    mesh = tmp_path / 'pair.stl'
+    trimesh.creation.box((1.0, 1.0, 1.0)).export(str(mesh))
+    corners = np.array(list(itertools.product((-0.5, 0.5), repeat=3)))
+    flat = corners * (1.0, 1.0, 1e-9)
+    kept = hulls.shipped(mesh)
+    hulls.write(kept, hulls.key(mesh), hulls.Hulls((corners, flat), 'cut'))
+    (hull,) = collision_pieces(str(kept))
+    assert np.ptp(hull, axis=0) == pytest.approx((1.0, 1.0, 1.0))
 
 
 def test_robot_with_an_unreadable_mesh_is_rolled_back_whole(store: SceneStore, tmp_path: Path):
@@ -423,7 +462,7 @@ def test_deleting_bodies_compiles_once_and_frees_their_assets(store: SceneStore,
     store.add_body(0, lambda spec: add_box_body(spec, 'env_0/Walls/w', (0.0, 3.0, 1.0), (1.0, 0.0, 0.0, 0.0), (4.0, 0.1, 2.0)))
     store.recompile(0)
     before = store.get_model(0)
-    assert (before.nmesh, before.nmat) == (2 + len(collision_hulls(path)), 2)
+    assert (before.nmesh, before.nmat) == (2 + len(collision_pieces(path)), 2)
 
     for index in range(3):
         assert store.remove(0, f'env_0/Obstacles/t{index}')

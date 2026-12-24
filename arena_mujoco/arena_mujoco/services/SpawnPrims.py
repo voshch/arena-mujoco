@@ -9,7 +9,7 @@ from arena_mujoco_msgs.srv import SpawnPrims
 
 from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
-from arena_mujoco.mesh_mat import add_box_body, add_mesh_body, collision_hulls, ensure_material, hull_bounds, prepare_hulls, set_box_inertial
+from arena_mujoco.mesh_mat import add_box_body, add_mesh_body, collision_pieces, ensure_material, piece_bounds, set_box_inertial
 from arena_mujoco.scene import IN_WALL, RejectedBodies
 
 from .utils import Service
@@ -33,8 +33,9 @@ def _add_prim(env_id: int, prim: Prim) -> bool:
     def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
         if mesh_path:
             visuals = [(visual.name, visual.mesh_path) for visual in prim.visuals]
-            bounds = hull_bounds(collision_hulls(mesh_path), scale) if prim.dynamic else None
-            body = add_mesh_body(spec, cache, prim.name, pos, quat, mesh_path, scale, visuals)
+            colliders = list(prim.colliders)
+            bounds = piece_bounds([points for path in colliders or [mesh_path] for points in collision_pieces(path)], scale) if prim.dynamic else None
+            body = add_mesh_body(spec, cache, prim.name, pos, quat, mesh_path, scale, visuals, colliders)
             if bounds is not None:
                 set_box_inertial(body, *bounds, prim.mass)
             return body
@@ -72,7 +73,6 @@ def _spawn_prims_cb(
     env_id = int(request.env_id)
     store.ensure_env(env_id)
 
-    prepare_hulls([path for prim in request.prims for path in (prim.mesh_path.strip(), *(visual.mesh_path for visual in prim.visuals)) if path])
     results = [_add_prim(env_id, prim) for prim in request.prims]
     if any(prim.mesh_path.strip() for prim in request.prims):
         try:

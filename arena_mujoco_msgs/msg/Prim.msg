@@ -7,6 +7,8 @@ string mesh_path
 Material material
 # further visuals of a mesh prim, each also a collider
 PrimVisual[] visuals
+# mesh or pieces files it collides with, empty => its own meshes
+string[] colliders
 # world-frame velocity of a moving box, read when is_static is false
 geometry_msgs/Vector3 velocity
 # false spawns a gravity-free body moving at velocity

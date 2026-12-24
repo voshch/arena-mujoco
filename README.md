@@ -145,20 +145,13 @@ A non-static prim (`is_static` false) is a moving body: a free joint with gravit
 
 `EditPrims` with `scale` resizes a prim in place: a box takes the scale as its side lengths, mesh geoms switch to their file at that scale. `EditPrims` with `pose` writes the pose into the spec as well as the model, so a moved obstacle stays moved across later recompiles, and teleports a moving prim, which keeps its velocity. `EditPrims` with `velocity` replaces the velocity of a moving prim and answers false for any other.
 
-### Collision hulls (`mesh_mat.collision_hulls`)
+### Collision pieces (`mesh_mat.collision_pieces`)
 
-MuJoCo collides a mesh by its convex hull, which fills the space under a table. Each obstacle mesh is therefore cut once into `<stem>_hull<n>.obj` files in the mesh cache, and every piece becomes a colliding geom in geom group 3 with at most 32 hull vertices. Group 3 is hidden from cameras, the viewer (key `3` shows it) and ray casts. The cut works on the connected parts of the file, so that a board carries loose items at the height it is drawn:
-
-1. Vertices closer than 0.01 % of the file's longest side are welded, and the triangles are split into connected parts.
-2. Flat holes are filled, since furniture leaves out faces that stand against a wall or under a board. The open top of a container, with a bottom and depth below it, stays open.
-3. A part whose faces all lie on its convex hull (within 0.2 % of the longest side) is one piece as it is. A flat part gets that 0.2 % as thickness below its surface, and a part under 2 % of the longest side is always one piece. Every other part goes through CoACD (concavity 0.02). A part that is still open is remeshed by CoACD, which rounds its surface, and takes concavity 0.05.
-4. A file gets at most 128 pieces. The concave parts take from what the convex ones leave, at least half, the widest first and each up to half of the rest, and parts beyond that are one piece each. Above 128 the pieces whose common hull adds the least volume are joined.
-
-`SpawnPrims` cuts the uncached files of a request on up to 8 threads, one per 3 GB of available memory, since a mesh of 200000 faces takes up to 2.5 GB while it is cut. A cold cache makes the first load of a furnished world slow, later loads read the cache. `MujocoSimulator` gives a spawn call 300 s per mesh file in it. The cache key carries `_HULL_VERSION`, to be raised with every change of the cut. A file that cannot be cut keeps its visual and collides with nothing, with a warning.
+An obstacle collides as the [convex pieces](../arena_assets/README.md#collision-pieces) of its collision mesh, in geom group 3 (key `3` in the viewer). `MujocoSimulator` has them cut before the spawn and names their files in `Prim.colliders` and `ArticulatedLink.colliders`, the server only loads them. A mesh without pieces collides as one hull, and so does an object new in a running episode until the next one.
 
 ### Meshes (`mesh_mat.mesh_parts`)
 
-MuJoCo reads OBJ, MSH and STL up to 200000 faces itself. Every other file goes through trimesh once: the scene is split per material into `<stem>_<digest>_<n>.obj` parts (plus a PNG per textured part, 1024 px at most) under `$TMPDIR/arena_mjmesh/<digest>/`, keyed by path, mtime and size, with a `parts.json` manifest that later processes reuse. A file above 200000 faces becomes one convex hull per sub-mesh. Parts keep the diffuse color the file declares. A file that declares none (plain STL) leaves the geom's own color alone, so a URDF `<material>` still applies.
+MuJoCo reads OBJ, MSH and STL up to 200000 faces itself. Every other file goes through trimesh once: the scene is split per material into `<stem>_<digest>_<n>.obj` parts (plus a PNG per textured part, 1024 px at most) under `$ARENA_DATA_DIR/cache/mujoco/<digest>/`, keyed by the content of the file and the images beside it, with a `parts.json` manifest that later processes reuse. `arena_mujoco.prepare` converts meshes and pedestrian rigs in processes of its own before the spawn asks for them, and drops entries nobody read for 30 days. A file above 200000 faces becomes one convex hull per sub-mesh. Parts keep the diffuse color the file declares. A file that declares none (plain STL) leaves the geom's own color alone, so a URDF `<material>` still applies.
 
 ### When the scene recompiles
 

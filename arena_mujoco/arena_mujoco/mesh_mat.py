@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
+import contextlib
 import functools
 import hashlib
 import itertools
@@ -12,7 +12,7 @@ import os
 import re
 import shutil
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,16 +22,15 @@ import numpy as np
 from arena_simulation_setup.utils.material import MdlUtil
 from PIL import Image
 
+from arena_assets import hulls
 from arena_mujoco.lights import glow_material
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from types import ModuleType
 
     import trimesh
     import trimesh.visual
     from arena_mujoco_msgs.msg import Material as MaterialMsg
-    from scipy.spatial import ConvexHull
 
     from arena_mujoco.scene import AssetCache
 
@@ -42,27 +41,13 @@ _MAX_MESH_FACES = 200_000
 _STL_HEADER_BYTES = 84
 _STL_FACE_BYTES = 50
 _HULL_POINTS = 20_000
-_HULL_VERSION = 3
-_HULL_CONCAVITY = 0.02
-_HULL_TOLERANCE = 0.002
-_WELD = 0.05
-_OPEN_CONCAVITY = 0.05
-_OPEN_SEARCH = {'mcts_iterations': 60, 'mcts_nodes': 10, 'mcts_max_depth': 2}
-_TOP_COVER = 0.9
-_TINY = 10.0
-_MAX_HULLS = 128
-_MIN_SHARE = 8
-_MERGE_NEIGHBORS = 12
-_FACE_CHUNK = 4096
-_MAX_HULL_VERTICES = 32
-_HULL_WORKERS = min(8, os.cpu_count() or 1)
-_HULL_WORKER_KB = 3_000_000
 COLLISION_GROUP = 3
 GLOW_VISUAL_PREFIX = 'glow_'
 _MAX_TEXTURE_PX = 1024
 _MIN_BOX_M = 1e-3
 
-_CACHE_DIR = Path(tempfile.gettempdir()) / 'arena_mjmesh'
+_STALE_S = 30 * 86400.0
+_IMAGES = ('.png', '.jpg', '.jpeg', '.tga', '.bmp', '.tif', '.tiff')
 
 _MDL_TEXTURE = re.compile(r'texture_2d\("([^"]+)"')
 _MDL_DIFFUSE_COLOR = re.compile(r'diffuse\w*\s*[:=]\s*color\(([^)]*)\)')
@@ -126,21 +111,46 @@ class PartGroup:
     uv: np.ndarray | None = None
 
 
+def cache_home() -> Path:
+    """Where converted meshes, textures and rigs are kept."""
+    return hulls.cache_dir('mujoco')
+
+
+def _entry(sources: Sequence[Path], variant: str) -> Path:
+    images = sorted(path for folder in {source.parent for source in sources} for path in folder.iterdir() if path.suffix.lower() in _IMAGES)
+    digest = hashlib.md5(f'{hulls.content_digest([*sources, *images])}|{variant}'.encode(), usedforsecurity=False).hexdigest()[:16]
+    return cache_home() / digest
+
+
+def is_cached(sources: Sequence[Path], variant: str, manifest: str) -> bool:
+    """True when `cache_entry` finds what it needs."""
+    return (_entry(sources, variant) / manifest).is_file()
+
+
 def cache_entry(sources: Sequence[Path], variant: str, manifest: str, write: Callable[[Path, str], None]) -> Path:
-    """Cache directory for the content of sources, filled once by write(stage, stem) and renamed into place."""
-    stats = [(source, source.stat()) for source in sources]
-    key = '|'.join(f'{source}:{stat.st_mtime_ns}:{stat.st_size}' for source, stat in stats)
-    digest = hashlib.md5(f'{key}|{variant}'.encode(), usedforsecurity=False).hexdigest()[:16]
-    out_dir = _CACHE_DIR / digest
+    """Cache directory for the content of sources and the images beside them, filled once by write(stage, stem) and renamed into place."""
+    out_dir = _entry(sources, variant)
     if not (out_dir / manifest).is_file():
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix=f'{digest}_', dir=_CACHE_DIR))
-        write(stage, f'{sources[0].stem}_{digest[:8]}')
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=f'{out_dir.name}_', dir=out_dir.parent))
+        stage.chmod(0o755)
+        write(stage, f'{sources[0].stem}_{out_dir.name[:8]}')
         try:
             stage.rename(out_dir)
         except OSError:
             shutil.rmtree(stage, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            os.utime(out_dir)
     return out_dir
+
+
+def clean() -> None:
+    """Delete converted meshes, textures and rigs nobody read for 30 days."""
+    for path in cache_home().iterdir():
+        with contextlib.suppress(OSError):
+            if path.stat().st_mtime < time.time() - _STALE_S:
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
 
 
 def cached_parts(sources: Sequence[Path], build: Callable[[], list[PartGroup]], texture_px: int = _MAX_TEXTURE_PX) -> tuple[MeshPart, ...]:
@@ -175,6 +185,11 @@ def _write_parts(out_dir: Path, stem: str, groups: list[PartGroup], texture_px: 
                 np.savetxt(fh, faces, fmt='f %d %d %d')
         entries.append({'file': f'{stem}_{index}.obj', 'rgba': group.rgba if group.rgba is None else list(group.rgba), 'texture': texture})
     (out_dir / 'parts.json').write_text(json.dumps(entries))
+
+
+def needs_conversion(path: Path) -> bool:
+    """True when `mesh_parts` still has to convert path."""
+    return not _loads_natively(str(path)) and not is_cached([path], str(_MAX_TEXTURE_PX), 'parts.json')
 
 
 def _converted_parts(source: Path) -> tuple[MeshPart, ...]:
@@ -237,247 +252,53 @@ def _trimesh_groups(source: Path) -> list[PartGroup]:
     ]
 
 
-_hulls_cache: dict[str, tuple[str, ...]] = {}
-
-
-@functools.cache
-def _coacd() -> ModuleType:
-    """The coacd module, its log level set once before any decomposition runs."""
-    import coacd
-
-    coacd.set_log_level('error')
-    return coacd
-
-
-def _welded(mesh: trimesh.Trimesh, gap: float) -> trimesh.Trimesh:
-    """The bare triangles of mesh with vertices up to gap apart made one."""
-    import trimesh
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-    from scipy.spatial import KDTree
-
-    pairs = KDTree(mesh.vertices).query_pairs(gap, output_type='ndarray')
-    count = len(mesh.vertices)
-    _, cluster = connected_components(coo_matrix((np.ones(len(pairs)), pairs.T), shape=(count, count)), directed=False)
-    _, first = np.unique(cluster, return_index=True)
-    welded = trimesh.Trimesh(mesh.vertices[first], cluster[mesh.faces], process=False)
-    welded.update_faces(welded.nondegenerate_faces())
-    welded.update_faces(welded.unique_faces())
-    return welded
-
-
-def _holes(part: trimesh.Trimesh, tolerance: float) -> list[tuple[list[int], np.ndarray]]:
-    """Flat boundary loops of part as vertex indices, each with the normal of the face it lacks."""
-    import trimesh
-
-    edges = part.edges[trimesh.grouping.group_rows(part.edges_sorted, require_count=1)]
-    following: dict[int, list[int]] = {}
-    for start, end in edges.tolist():
-        following.setdefault(end, []).append(start)
-    holes = []
-    while following:
-        loop = [next(iter(following))]
-        while loop[-1] in following:
-            onward = following[loop[-1]]
-            loop.append(onward.pop())
-            if not onward:
-                del following[loop[-2]]
-            if loop[-1] == loop[0]:
-                break
-        if loop[-1] != loop[0] or len(loop) < 4:
-            continue
-        rim = part.vertices[loop[:-1]]
-        center = rim.mean(axis=0)
-        normal = np.cross(rim - center, np.roll(rim, -1, axis=0) - center).sum(axis=0)
-        length = np.linalg.norm(normal)
-        if length > 0.0 and np.abs((rim - center) @ normal).max() <= tolerance * length:
-            holes.append((loop[:-1], normal / length))
-    return holes
-
-
-def _closed(part: trimesh.Trimesh, tolerance: float) -> trimesh.Trimesh:
-    """part with its flat holes filled, except the open top of a container: one with depth below it and a bottom."""
-    import shapely
-    import trimesh
-
-    if part.is_watertight:
-        return part
-    holes = _holes(part, tolerance)
-    bottomless = any(normal[2] < -0.5 for _, normal in holes)
-    faces = [np.asarray(part.faces)]
-    for loop, normal in holes:
-        rim = part.vertices[loop]
-        if normal[2] > 0.5 and not bottomless and rim[:, 2].min() - part.bounds[0][2] > _TINY * tolerance:
-            continue
-        center = rim.mean(axis=0)
-        across = np.linalg.svd(normal[None])[2][1]
-        flat = np.column_stack([(rim - center) @ across, (rim - center) @ np.cross(normal, across)])
-        outline = shapely.Polygon(flat)
-        if not outline.is_valid:
-            continue
-        for triangle in shapely.orient_polygons(shapely.get_parts(shapely.constrained_delaunay_triangles(outline))):
-            corners = shapely.get_coordinates(triangle)[:3]
-            faces.append(np.array([[loop[int(np.linalg.norm(flat - corner, axis=1).argmin())] for corner in corners]]))
-    return trimesh.Trimesh(np.asarray(part.vertices), np.concatenate(faces), process=False)
-
-
-def _facing(part: trimesh.Trimesh) -> np.ndarray:
-    """Sum of the face normals of part, weighted by area."""
-    return (part.face_normals * part.area_faces[:, None]).sum(axis=0)
-
-
-def _solid(points: np.ndarray, normal: np.ndarray, tolerance: float) -> list[np.ndarray]:
-    """points as one piece, flat ones given a thickness of tolerance against normal, none when they are a mere line."""
-    _, _, axes = np.linalg.svd(points - points.mean(axis=0), full_matrices=len(points) < 3)
-    _, width, thickness = np.ptp(points @ axes.T, axis=0)
-    if width <= _WELD * tolerance:
-        return []
-    if thickness >= tolerance / 2:
-        return [points]
-    return [np.concatenate([points, points - tolerance * axes[2] * (1.0 if axes[2] @ normal >= 0.0 else -1.0)])]
-
-
-def _convex(part: trimesh.Trimesh, hull: ConvexHull, tolerance: float) -> bool:
-    """True when every face of part lies on its hull, faces may be missing anywhere but on top."""
-    faces = np.flatnonzero(part.area_faces > tolerance**2)
-    offsets = (part.face_normals * part.triangles_center).sum(axis=1)
-    outline = hull.points[hull.vertices].T
-    for chunk in np.array_split(faces, len(faces) // _FACE_CHUNK + 1):
-        if ((part.face_normals[chunk] @ outline).max(axis=1) - offsets[chunk]).max(initial=0.0) > tolerance:
-            return False
-    if part.is_watertight or part.extents[:2].min() < _TINY * tolerance:
-        return True
-    corners = hull.points[hull.simplices]
-    areas = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1) / 2.0
-    top = (np.maximum(hull.equations[:, 2], 0.0) * areas).sum()
-    return (np.maximum(part.face_normals[:, 2], 0.0) * part.area_faces).sum() > _TOP_COVER * top
-
-
-def _decomposed(part: trimesh.Trimesh, tolerance: float, limit: int) -> list[np.ndarray]:
-    """Corner points of at most limit convex pieces that follow the surface of one concave part."""
-    if limit < 2:
-        return [np.asarray(part.vertices)]
-    coacd = _coacd()
-    concavity, search = (_HULL_CONCAVITY, {}) if part.is_watertight else (_OPEN_CONCAVITY, _OPEN_SEARCH)
-    pieces = coacd.run_coacd(
-        coacd.Mesh(np.asarray(part.vertices, dtype=np.float64), np.asarray(part.faces, dtype=np.int32)),
-        threshold=float(np.clip(4.0 * tolerance / part.extents.max(), concavity, 1.0)),
-        max_convex_hull=limit,
-        **search,
-    )
-    return [np.asarray(vertices) for vertices, _ in pieces]
-
-
-def _pieces(parts: Sequence[trimesh.Trimesh], tolerance: float) -> list[np.ndarray]:
-    """Corner points of the convex pieces of parts: a convex or tiny part as it is, the concave ones, the widest first, up to half of what is left of _MAX_HULLS each."""
-    from scipy.spatial import ConvexHull
-
-    pieces, concave = [], []
-    for part in (_closed(part, tolerance) for part in parts):
-        if part.is_watertight and part.volume < 0.0:
-            part.invert()
-        solid = _solid(np.asarray(part.vertices), _facing(part), tolerance)
-        if not solid or len(solid[0]) > len(part.vertices) or part.extents.max() < _TINY * tolerance or _convex(part, ConvexHull(solid[0]), tolerance):
-            pieces += solid
-        else:
-            concave.append(part)
-    room = max(_MAX_HULLS - len(pieces), _MAX_HULLS // 2)
-    concave.sort(key=lambda part: -part.extents[0] * part.extents[1])
-    for part in concave:
-        cut = _decomposed(part, tolerance, min(room, max(room // 2, _MIN_SHARE)))
-        pieces += [solid for points in cut for solid in _solid(points, _facing(part), tolerance)]
-        room = max(room - len(cut), 0)
-    return pieces
-
-
-def _merged_pieces(pieces: list[np.ndarray], limit: int) -> list[np.ndarray]:
-    """pieces joined pair by pair, the pair whose common hull adds the least volume first, until limit are left."""
-    from scipy.spatial import ConvexHull
-
-    hulls = {index: ConvexHull(points) for index, points in enumerate(pieces)}
-    boxes = {index: (points.min(axis=0), points.max(axis=0)) for index, points in enumerate(pieces)}
-    costs: dict[tuple[int, int], float] = {}
-
-    def weigh(index: int, others: Sequence[int]) -> None:
-        low, high = boxes[index]
-        gaps = [np.linalg.norm(np.maximum(0.0, np.maximum(low - boxes[other][1], boxes[other][0] - high))) for other in others]
-        for nearest in np.argsort(gaps, kind='stable')[:_MERGE_NEIGHBORS]:
-            other = others[nearest]
-            joint = ConvexHull(np.concatenate([hulls[index].points, hulls[other].points]))
-            costs[min(index, other), max(index, other)] = joint.volume - hulls[index].volume - hulls[other].volume
-
-    for index in hulls:
-        weigh(index, [other for other in hulls if other != index])
-    for index in range(len(pieces), 2 * len(pieces) - limit):
-        first, second = min(costs, key=lambda pair: (costs[pair], pair))
-        points = np.concatenate([hulls.pop(first).points, hulls.pop(second).points])
-        del boxes[first], boxes[second]
-        for pair in [pair for pair in costs if first in pair or second in pair]:
-            del costs[pair]
-        points = points[ConvexHull(points).vertices]
-        boxes[index] = (points.min(axis=0), points.max(axis=0))
-        others = list(hulls)
-        hulls[index] = ConvexHull(points)
-        weigh(index, others)
-    return [hull.points for hull in hulls.values()]
-
-
-def _write_hulls(out_dir: Path, stem: str, source: Path) -> None:
-    """Write the convex pieces of source as <stem>_hull<n>.obj into out_dir, plus the hulls.json manifest."""
-    import trimesh
-
-    loaded = trimesh.load(str(source))
-    meshes = loaded.dump(concatenate=False) if isinstance(loaded, trimesh.Scene) else [loaded]
-    meshes = [mesh for mesh in meshes if isinstance(mesh, trimesh.Trimesh) and len(mesh.faces)]
-    if not meshes:
-        raise ValueError(f'{source} holds no triangle mesh')
-    corners = np.concatenate([mesh.bounds for mesh in meshes])
-    tolerance = _HULL_TOLERANCE * float(np.ptp(corners, axis=0).max())
-    pieces = _pieces([part for mesh in meshes for part in _welded(mesh, _WELD * tolerance).split(only_watertight=False, repair=False)], tolerance)
-    if len(pieces) > _MAX_HULLS:
-        pieces = _merged_pieces(pieces, _MAX_HULLS)
-    files = []
+def _compile_alone(pieces: Sequence[np.ndarray]) -> bool:
+    """True when MuJoCo accepts pieces as meshes."""
+    spec = mujoco.MjSpec()
     for index, points in enumerate(pieces):
-        hull = trimesh.convex.convex_hull(points)
-        files.append(f'{stem}_hull{index}.obj')
-        with open(out_dir / files[-1], 'w') as fh:
-            np.savetxt(fh, hull.vertices, fmt='v %.6f %.6f %.6f')
-            np.savetxt(fh, np.asarray(hull.faces) + 1, fmt='f %d %d %d')
-    (out_dir / 'hulls.json').write_text(json.dumps(files))
+        mesh = spec.add_mesh(name=f'piece_{index}')
+        mesh.uservert = np.asarray(points, dtype=np.float64).ravel()
+        mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+        spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh.name)
+    try:
+        spec.compile()
+    except ValueError:
+        return False
+    return True
 
 
-def collision_hulls(path: str) -> tuple[str, ...]:
-    """Convex pieces of a mesh file as OBJ files, decomposed once per file content into the mesh cache."""
-    cached = _hulls_cache.get(path)
-    if cached is None:
-        source = Path(path)
-        out_dir = cache_entry([source], f'hulls:{_HULL_VERSION}:{_HULL_CONCAVITY}:{_HULL_TOLERANCE}:{_OPEN_CONCAVITY}:{_MAX_HULLS}', 'hulls.json', lambda stage, stem: _write_hulls(stage, stem, source))
-        cached = _hulls_cache[path] = tuple(str(out_dir / file) for file in json.loads((out_dir / 'hulls.json').read_text()))
-    return cached
+def _accepted(pieces: tuple[np.ndarray, ...], path: str) -> tuple[np.ndarray, ...]:
+    """pieces, or their common hull when MuJoCo refuses one, so that it costs neither the spawn nor leaves a gap."""
+    if _compile_alone(pieces):
+        return pieces
+    _logger.warning(f'{path} collides as one hull: MuJoCo refuses a piece of it')
+    return (np.concatenate(pieces),)
 
 
-def _hull_workers() -> int:
-    """Files cut at the same time: one per _HULL_WORKER_KB of available memory, at least one and _HULL_WORKERS at most."""
-    meminfo = dict(line.split(':') for line in Path('/proc/meminfo').read_text().splitlines())
-    return max(1, min(_HULL_WORKERS, int(meminfo['MemAvailable'].split()[0]) // _HULL_WORKER_KB))
+def refused(path: str) -> bool:
+    """True when the pieces in the file at path collide as one hull because MuJoCo refuses one of them."""
+    found = hulls.read(Path(path))
+    return found is not None and not _compile_alone(found.pieces)
 
 
-def prepare_hulls(paths: Sequence[str]) -> None:
-    """Decompose the mesh files not in the cache yet, several at a time, a file that fails gets no hulls, and hand the memory freed after each back to the system."""
+@functools.lru_cache(maxsize=1024)
+def _pieces_of(path: str, digest: str) -> tuple[np.ndarray, ...]:
+    found = hulls.read(Path(path), digest or None)
+    if found is None:
+        raise ValueError(f'{path} holds no collision pieces of version {hulls.VERSION}')
+    return _accepted(found.pieces, path)
 
-    def decompose(path: str) -> None:
-        try:
-            collision_hulls(path)
-        except Exception as exc:  # noqa: BLE001 - an undecomposable mesh still gets its visual
-            _logger.warning(f'{path} collides with nothing, its convex decomposition failed: {exc!r}')
-            _hulls_cache[path] = ()
-        ctypes.CDLL(None).malloc_trim(0)
 
-    missing = [path for path in dict.fromkeys(paths) if path not in _hulls_cache]
-    if missing:
-        _coacd()
-        with ThreadPoolExecutor(max_workers=_hull_workers(), thread_name_prefix='mj_hull') as pool:
-            list(pool.map(decompose, missing))
+def collision_pieces(path: str) -> tuple[np.ndarray, ...]:
+    """Corner points of the convex pieces in a pieces file, or kept for a mesh file, whose single hull stands in until it is cut."""
+    source = Path(path)
+    if path.endswith(hulls.SUFFIX) or source.parent == hulls.cache_dir():
+        return _pieces_of(path, '')
+    for shape in hulls.Shape:
+        if (kept := hulls.find(source, shape)) is not None:
+            return _pieces_of(str(kept), hulls.key(source, shape))
+    _logger.warning(f'{path} collides as its hull: nothing cut it before the spawn')
+    return _accepted(hulls.shaped(source, hulls.Shape.HULL).pieces, path)
 
 
 def part_material(spec: mujoco.MjSpec, cache: AssetCache, part: MeshPart) -> str | None:
@@ -510,11 +331,9 @@ def _texture_file(image_path: str) -> str:
     with Image.open(image_path) as img:
         if max(img.size) <= _MAX_TEXTURE_PX:
             return image_path
-        stat = os.stat(image_path)
-        digest = hashlib.md5(f'{image_path}:{stat.st_mtime_ns}:{stat.st_size}'.encode(), usedforsecurity=False).hexdigest()[:16]
-        out = _CACHE_DIR / f'texture_{digest}.png'
+        out = cache_home() / f'texture_{hulls.content_digest([Path(image_path)])[:16]}.png'
         if not out.is_file():
-            _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            out.parent.mkdir(parents=True, exist_ok=True)
             small = img.convert('RGB')
             small.thumbnail((_MAX_TEXTURE_PX, _MAX_TEXTURE_PX))
             stage = out.with_suffix(f'.{os.getpid()}.png')
@@ -666,12 +485,11 @@ def add_box_body(
     return body
 
 
-def hull_bounds(hulls: Sequence[str], scale: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray]:
-    """Corners of the box around the convex pieces in hulls at scale, ValueError when there are none."""
-    points = [[float(value) for value in line.split()[1:4]] for file in hulls for line in Path(file).read_text().splitlines() if line.startswith('v ')]
-    if not points:
+def piece_bounds(pieces: Sequence[np.ndarray], scale: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray]:
+    """Corners of the box around the convex pieces at scale, ValueError when there are none."""
+    if not pieces:
         raise ValueError('no collision geometry')
-    scaled = np.asarray(points) * np.asarray(scale)
+    scaled = np.concatenate(pieces) * np.asarray(scale)
     return scaled.min(axis=0), scaled.max(axis=0)
 
 
@@ -711,9 +529,9 @@ def add_plane_body(
     return body
 
 
-def _mesh_asset(spec: mujoco.MjSpec, cache: AssetCache, kind: str, file: str, scale: tuple[float, float, float]) -> str:
-    """Name of the mesh asset for file at scale, kind 'hull' capping its convex hull for collision."""
-    mesh_cache_key = (kind, file, tuple(scale))
+def _mesh_asset(spec: mujoco.MjSpec, cache: AssetCache, file: str, scale: tuple[float, float, float]) -> str:
+    """Name of the mesh asset for file at scale."""
+    mesh_cache_key = ('mesh', file, tuple(scale))
     mesh_name = cache.get(mesh_cache_key)
     if mesh_name is None:
         mesh = spec.add_mesh()
@@ -721,9 +539,22 @@ def _mesh_asset(spec: mujoco.MjSpec, cache: AssetCache, kind: str, file: str, sc
         mesh.file = file
         mesh.scale = list(scale)
         mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL
-        if kind == 'hull':
-            mesh.maxhullvert = _MAX_HULL_VERTICES
         mesh_name = cache.add(mesh_cache_key, mesh)
+    return mesh_name
+
+
+def _piece_asset(spec: mujoco.MjSpec, cache: AssetCache, points: np.ndarray, scale: tuple[float, float, float]) -> str:
+    """Name of the mesh asset for the convex piece around points at scale."""
+    flat = np.asarray(points, dtype=np.float64).ravel()
+    piece_key = ('piece', flat.tobytes(), tuple(scale))
+    mesh_name = cache.get(piece_key)
+    if mesh_name is None:
+        mesh = spec.add_mesh()
+        mesh.name = f'mesh_{next(_mesh_counter)}'
+        mesh.uservert = flat
+        mesh.scale = list(scale)
+        mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+        mesh_name = cache.add(piece_key, mesh)
     return mesh_name
 
 
@@ -741,7 +572,7 @@ def add_part_geoms(
     for part in parts:
         geom = body.add_geom()
         geom.type = mujoco.mjtGeom.mjGEOM_MESH
-        geom.meshname = _mesh_asset(spec, cache, 'mesh', part.file, scale)
+        geom.meshname = _mesh_asset(spec, cache, part.file, scale)
         geom.pos = list(pos)
         geom.group = group
         material = part_material(spec, cache, part)
@@ -769,7 +600,7 @@ def add_glow_geoms(
             material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = spec.material(ensure_texture_material(spec, cache, part.texture, tiled=False)).textures[mujoco.mjtTextureRole.mjTEXROLE_RGB]
         geom = body.add_geom()
         geom.type = mujoco.mjtGeom.mjGEOM_MESH
-        geom.meshname = _mesh_asset(spec, cache, 'mesh', part.file, scale)
+        geom.meshname = _mesh_asset(spec, cache, part.file, scale)
         geom.material = cache.add(None, material)
         geom.contype = 0
         geom.conaffinity = 0
@@ -779,15 +610,15 @@ def add_hull_geoms(
     spec: mujoco.MjSpec,
     cache: AssetCache,
     body: mujoco.MjsBody,
-    hulls: Sequence[str],
+    pieces: Sequence[np.ndarray],
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> list[mujoco.MjsGeom]:
-    """Add one colliding convex mesh geom per hull file to body, in the group cameras and rays skip."""
+    """Add one colliding geom per convex piece to body, in the group cameras and rays skip."""
     geoms = []
-    for file in hulls:
+    for points in pieces:
         geom = body.add_geom()
         geom.type = mujoco.mjtGeom.mjGEOM_MESH
-        geom.meshname = _mesh_asset(spec, cache, 'hull', file, scale)
+        geom.meshname = _piece_asset(spec, cache, points, scale)
         geom.group = COLLISION_GROUP
         geoms.append(geom)
     return geoms
@@ -799,8 +630,8 @@ def scale_body(spec: mujoco.MjSpec, cache: AssetCache, body: mujoco.MjsBody, sca
         if geom.type == mujoco.mjtGeom.mjGEOM_BOX:
             geom.size = [max(side, _MIN_BOX_M) / 2.0 for side in scale]
         elif geom.type == mujoco.mjtGeom.mjGEOM_MESH:
-            kind = 'hull' if geom.group == COLLISION_GROUP else 'mesh'
-            geom.meshname = _mesh_asset(spec, cache, kind, spec.mesh(geom.meshname).file, scale)
+            mesh = spec.mesh(geom.meshname)
+            geom.meshname = _mesh_asset(spec, cache, mesh.file, scale) if mesh.file else _piece_asset(spec, cache, np.asarray(mesh.uservert), scale)
 
 
 def add_mesh_geoms(
@@ -809,11 +640,12 @@ def add_mesh_geoms(
     body: mujoco.MjsBody,
     mesh_path: str,
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    colliders: Sequence[str] = (),
 ) -> None:
-    """Give body the visual, ray-visible geoms of mesh_path plus its convex pieces as colliders."""
+    """Give body the visual, ray-visible geoms of mesh_path plus the convex pieces of colliders, by default its own."""
     add_part_geoms(spec, cache, body, mesh_parts(mesh_path), scale)
-    prepare_hulls([mesh_path])
-    add_hull_geoms(spec, cache, body, collision_hulls(mesh_path), scale)
+    for collider in colliders or [mesh_path]:
+        add_hull_geoms(spec, cache, body, collision_pieces(collider), scale)
 
 
 def add_mesh_body(
@@ -825,14 +657,15 @@ def add_mesh_body(
     mesh_path: str,
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
     visuals: Sequence[tuple[str, str]] = (),
+    colliders: Sequence[str] = (),
 ) -> mujoco.MjsBody:
-    """Add a static body that looks like mesh_path and its further (visual name, mesh file) visuals and collides as their convex decomposition, a glow_<material> visual in materials its light glows."""
+    """Add a static body that looks like mesh_path and its further (visual name, mesh file) visuals and collides as the pieces of colliders, by default theirs, a glow_<material> visual in materials its light glows."""
     body = spec.worldbody.add_body()
     body.name = name
     body.pos = list(pos)
     body.quat = list(quat)
-    add_mesh_geoms(spec, cache, body, mesh_path, scale)
-    add_visual_geoms(spec, cache, body, name, visuals, scale)
+    add_mesh_geoms(spec, cache, body, mesh_path, scale, colliders)
+    add_visual_geoms(spec, cache, body, name, visuals, scale, solid=not colliders)
     return body
 
 
@@ -843,15 +676,17 @@ def add_visual_geoms(
     owner: str,
     visuals: Sequence[tuple[str, str]],
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    *,
+    solid: bool = True,
 ) -> None:
-    """Give body the geoms and colliders of further (visual name, mesh file) visuals, a glow_<material> visual glowing in owner's light."""
+    """Give body the geoms and, when solid, the colliders of further (visual name, mesh file) visuals, a glow_<material> visual glowing in owner's light."""
     for visual, path in visuals:
         if visual.startswith(GLOW_VISUAL_PREFIX):
             add_glow_geoms(spec, cache, body, glow_material(owner, visual.removeprefix(GLOW_VISUAL_PREFIX)), mesh_parts(path), scale)
         else:
             add_part_geoms(spec, cache, body, mesh_parts(path), scale)
-        prepare_hulls([path])
-        add_hull_geoms(spec, cache, body, collision_hulls(path), scale)
+        if solid:
+            add_hull_geoms(spec, cache, body, collision_pieces(path), scale)
 
 
 __all__ = [
@@ -869,14 +704,17 @@ __all__ = [
     'add_visual_geoms',
     'add_plane_body',
     'cache_entry',
+    'cache_home',
     'cached_parts',
-    'collision_hulls',
+    'collision_pieces',
     'ensure_material',
     'ensure_rgba_material',
     'ensure_texture_material',
+    'is_cached',
     'mesh_parts',
+    'needs_conversion',
     'obj_albedo',
     'part_material',
-    'prepare_hulls',
+    'piece_bounds',
     'scale_body',
 ]

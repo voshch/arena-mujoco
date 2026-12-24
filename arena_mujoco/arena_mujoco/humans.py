@@ -13,7 +13,7 @@ from PIL import Image
 
 from arena_assets.rig import Rig as BodyRig
 from arena_assets.rig import rig_of
-from arena_mujoco.mesh_mat import MeshPart, cache_entry, part_material
+from arena_mujoco.mesh_mat import MeshPart, cache_entry, is_cached, part_material
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -508,7 +508,17 @@ def _read_rig(out_dir: Path, z_offset: float, body_rig: BodyRig | None) -> Rig:
         )
 
 
+_RIG_VARIANT = f'bones at joints, neutral stance from the clip:{_TEXTURE_PX}'
 _rigs: dict[str, Rig] = {}
+
+
+def _rig_sources(actor: Actor) -> list[Path]:
+    return [actor.skin, *(actor.clips[name] for name in sorted(actor.clips))]
+
+
+def needs_rig(sdf_path: str) -> bool:
+    """True when `actor_rig` still has to build the rig of an actor SDF."""
+    return not is_cached(_rig_sources(read_actor(sdf_path)), _RIG_VARIANT, _RIG_FILE)
 
 
 def actor_rig(sdf_path: str) -> Rig:
@@ -516,8 +526,7 @@ def actor_rig(sdf_path: str) -> Rig:
     rig = _rigs.get(sdf_path)
     if rig is None:
         actor = read_actor(sdf_path)
-        sources = [actor.skin, *(actor.clips[name] for name in sorted(actor.clips))]
-        out_dir = cache_entry(sources, f'bones at joints, neutral stance from the clip:{_TEXTURE_PX}', _RIG_FILE, lambda stage, stem: _write_rig(stage, stem, actor))
+        out_dir = cache_entry(_rig_sources(actor), _RIG_VARIANT, _RIG_FILE, lambda stage, stem: _write_rig(stage, stem, actor))
         rig = _rigs[sdf_path] = _read_rig(out_dir, actor.z_offset, rig_of(sdf_path))
     return rig
 

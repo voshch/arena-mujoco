@@ -9,6 +9,8 @@ string parent
 # geometry in the model frame, empty for a link without any
 string mesh_path
 PrimVisual[] visuals
+# mesh or pieces files it collides with, empty => its own meshes
+string[] colliders
 # kg, center of mass in the model frame, principal moments along the model axes
 float64 mass
 geometry_msgs/Point center
