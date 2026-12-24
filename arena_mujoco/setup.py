@@ -20,7 +20,7 @@ setup(
     license='MIT',
     entry_points={
         'console_scripts': [
-            'run_mujoco = arena_mujoco.run_mujoco:main',
+            'run_mujoco = arena_mujoco.nodes:run_mujoco',
         ],
     },
 )
