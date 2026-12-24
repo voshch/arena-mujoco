@@ -49,15 +49,16 @@ class SceneNode(rclpy.node.Node):
     ) -> ResetWorld.Response:
         env_id = int(request.env_id)
         self._scene_store.ensure_env(env_id)
-        forget_robots(env_id, '')
-        forget_articulated(env_id, '/')
-        self._scene_store.detach_under(env_id, '')
-        self._scene_store.remove_by_prefix(env_id, '')
-        reset_env(env_id)
-        lighting(env_id).clear()
-        self._scene_store.recompile(env_id)
+        self._clear_env(env_id)
         response.ret = True
         return response
+
+    def _clear_env(self, env_id: int) -> bool:
+        forget_robots(env_id, '')
+        forget_articulated(env_id, '/')
+        reset_env(env_id)
+        lighting(env_id).clear()
+        return self._scene_store.clear(env_id)
 
     def _cb_delete_prims(
         self,
@@ -68,6 +69,9 @@ class SceneNode(rclpy.node.Node):
         self._scene_store.ensure_env(env_id)
         ret: list[bool] = []
         for name in request.names:
+            if name == f'env_{env_id}/':
+                ret.append(self._clear_env(env_id))
+                continue
             forget_robots(env_id, name)
             forget_articulated(env_id, name)
             if name.rstrip('/') == f'env_{env_id}':

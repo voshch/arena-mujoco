@@ -45,6 +45,25 @@ def test_empty_prefix_deletes_every_body(store: SceneStore):
     assert store.get_model(0).nbody == 1
 
 
+def test_clearing_an_env_empties_it_and_leaves_the_others_alone(store: SceneStore):
+    store.ensure_env(1)
+    for env_id in (0, 1):
+        store.add_body(env_id, _box(f'env_{env_id}/Obstacles/crate', (1.0, 0.0, 0.1)))
+        store.recompile(env_id)
+    store.step(5)
+    other = store.get_model(1)
+    assert store.clear(0)
+    assert not store.find(0, 'env_0/Obstacles/crate')
+    assert store.get_model(0).nbody == 1
+    assert store.get_model(1) is other
+    assert store.find(1, 'env_1/Obstacles/crate')
+    assert store.get_data(0).time == pytest.approx(store.time)
+    assert not store.clear(0)
+    store.add_body(0, _box('env_0/Obstacles/crate', (2.0, 0.0, 0.1)))
+    store.recompile(0)
+    assert store.get_body_pose(0, 'env_0/Obstacles/crate')[0] == pytest.approx((2.0, 0.0, 0.1))
+
+
 def test_moved_static_body_stays_moved_across_a_recompile(store: SceneStore):
     store.add_body(0, _box('env_0/Obstacles/crate', (1.0, 0.0, 0.1)))
     store.recompile(0)

@@ -77,8 +77,8 @@ All services are on the global `/mujoco/` namespace. `env_id` selects the target
 | `mujoco/UnpauseSimulation` | `std_srvs/Trigger` | Resume step loop |
 | `mujoco/Step` | `arena_mujoco_msgs/Step` | Advance all envs by `n` steps (RL determinism) |
 | `mujoco/SetLoopRates` | `arena_mujoco_msgs/SetLoopRates` | Set the physics, ROS tick and camera frame periods |
-| `mujoco/ResetWorld` | `arena_mujoco_msgs/ResetWorld` | Prefix-delete all bodies for `env_id`, drop its lights, recompile |
-| `mujoco/DeletePrims` | `arena_mujoco_msgs/DeletePrims` | Delete named bodies; trailing `/` triggers prefix delete |
+| `mujoco/ResetWorld` | `arena_mujoco_msgs/ResetWorld` | Give `env_id` an empty scene, its lights included |
+| `mujoco/DeletePrims` | `arena_mujoco_msgs/DeletePrims` | Delete named bodies. Trailing `/` triggers prefix delete, `env_<id>/` empties the env like `ResetWorld` |
 
 ### World content (via `services` registry)
 

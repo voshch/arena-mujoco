@@ -418,6 +418,14 @@ class SceneStore:
         assert scene.data is not None
         scene.data.time = self.time
 
+    def clear(self, env_id: int) -> bool:
+        """Give env_id an empty scene at once, however much the old one held. Returns True when it held a body."""
+        held = bool(self._require(env_id).names)
+        del self._envs[env_id]
+        _LIBC.malloc_trim(0)
+        self.ensure_env(env_id)
+        return held
+
     def add_body(
         self,
         env_id: int,
