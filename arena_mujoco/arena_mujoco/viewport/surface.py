@@ -85,7 +85,7 @@ class Viewport:
         node.create_service(ViewportSetReferenceFrame, f'{NAMESPACE}/set_reference_frame', self._cb_set_reference_frame)
         node.create_service(ViewportSetProjection, f'{NAMESPACE}/set_projection', self._cb_set_projection)
         node.create_service(ViewportSetCutaway, f'{NAMESPACE}/set_cutaway', self._cb_set_cutaway)
-        node.create_service(ViewportCapture, f'{NAMESPACE}/capture', self._cb_capture, callback_group=MutuallyExclusiveCallbackGroup())  # pyright: ignore[reportArgumentType]
+        node.create_service(ViewportCapture, f'{NAMESPACE}/capture', self._cb_capture, callback_group=MutuallyExclusiveCallbackGroup())
         node.create_subscription(ViewportView, f'{NAMESPACE}/cmd_view', self._cb_cmd_view, STREAM_QOS)
 
     @property

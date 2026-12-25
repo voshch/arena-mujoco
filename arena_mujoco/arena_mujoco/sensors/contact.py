@@ -63,8 +63,8 @@ def contacts_message(model: mujoco.MjModel, data: mujoco.MjData, body_id: int, h
         sign = -1.0 if own_is_geom0 else 1.0
         frame = data.contact.frame[index].reshape(3, 3)
         normal = frame[0] * sign
-        contact.positions.append(Vector3(x=x, y=y, z=z))  # pyright: ignore[reportAttributeAccessIssue]
-        contact.normals.append(Vector3(x=float(normal[0]), y=float(normal[1]), z=float(normal[2])))  # pyright: ignore[reportAttributeAccessIssue]
+        contact.positions.append(Vector3(x=x, y=y, z=z))
+        contact.normals.append(Vector3(x=float(normal[0]), y=float(normal[1]), z=float(normal[2])))
         contact.depths.append(float(-data.contact.dist[index]))
         local_wrench = np.zeros(6)
         mujoco.mj_contactForce(model, data, index, local_wrench)
@@ -91,7 +91,7 @@ def contacts_message(model: mujoco.MjModel, data: mujoco.MjData, body_id: int, h
                 torque=Vector3(x=float(-torque[0]), y=float(-torque[1]), z=float(-torque[2])),
             ),
         )
-        contact.wrenches.append(joint_wrench)  # pyright: ignore[reportAttributeAccessIssue]
+        contact.wrenches.append(joint_wrench)
     return Contacts(header=header, contacts=list(pairs.values()))
 
 
