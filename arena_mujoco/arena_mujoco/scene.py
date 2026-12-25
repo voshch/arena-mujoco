@@ -5,8 +5,10 @@ from __future__ import annotations
 import ctypes
 import itertools
 import logging
+import math
 import os
 import re
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -36,6 +38,8 @@ _BOX_FACE_QUADS = 64
 
 _STEP_WORKERS = min(16, os.cpu_count() or 1)
 
+_mesh_counter = itertools.count(1)
+
 
 def sanitize_id(s: str) -> str:
     """Map a raw frame id to a MuJoCo-safe element id (slashes and dashes folded to underscores)."""
@@ -52,12 +56,31 @@ class RejectedBodies(ValueError):
     """The bodies and assets added since the last compile made the spec uncompilable and were dropped."""
 
 
+@dataclass(frozen=True)
+class MeshAsset:
+    """A mesh from a file, or the convex hull around vertices, at scale."""
+
+    scale: tuple[float, float, float]
+    file: str = ''
+    vertices: np.ndarray | None = None
+
+    def add_to(self, spec: mujoco.MjSpec, name: str) -> None:
+        mesh = spec.add_mesh(name=name, scale=list(self.scale))
+        if self.vertices is None:
+            mesh.file = self.file
+            mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL
+        else:
+            mesh.uservert = self.vertices
+            mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+
+
 class AssetCache:
-    """Names of the reusable assets in one env spec, plus the elements added since the last compile."""
+    """Names of the reusable assets of one env, plus those added since the last compile. Meshes live here and enter only the spec that is compiled, deleting one from a spec takes time in proportion to the whole spec."""
 
     def __init__(self) -> None:
+        self.meshes: dict[str, MeshAsset] = {}
         self._names: dict[tuple, str] = {}
-        self._pending: list[tuple[tuple | None, mujoco.MjsElement]] = []
+        self._pending: list[tuple[tuple | None, str, mujoco.MjsElement | None]] = []
 
     def get(self, key: tuple) -> str | None:
         return self._names.get(key)
@@ -66,8 +89,16 @@ class AssetCache:
         """Record a freshly added spec element, under key when later callers may reuse it."""
         if key is not None:
             self._names[key] = element.name
-        self._pending.append((key, element))
+        self._pending.append((key, element.name, element))
         return element.name
+
+    def add_mesh(self, key: tuple, mesh: MeshAsset) -> str:
+        """Record mesh under key and return its name."""
+        name = f'mesh_{next(_mesh_counter)}'
+        self.meshes[name] = mesh
+        self._names[key] = name
+        self._pending.append((key, name, None))
+        return name
 
     @property
     def uncommitted(self) -> bool:
@@ -77,13 +108,19 @@ class AssetCache:
         self._pending.clear()
 
     def forget(self, names: set[str]) -> None:
-        """Drop the keys of assets that left the spec."""
+        """Drop the meshes and the keys of assets no longer used."""
+        for name in names & self.meshes.keys():
+            del self.meshes[name]
         self._names = {key: name for key, name in self._names.items() if name not in names}
+        self._pending = [entry for entry in self._pending if entry[1] not in names]
 
     def rollback(self, spec: mujoco.MjSpec) -> None:
         """Delete every element added since the last commit."""
-        for key, element in reversed(self._pending):
-            spec.delete(element)
+        for key, name, element in reversed(self._pending):
+            if element is None:
+                del self.meshes[name]
+            else:
+                spec.delete(element)
             if key is not None:
                 del self._names[key]
         self._pending.clear()
@@ -139,6 +176,24 @@ class _Carry:
     collide: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=int))
 
 
+@dataclass
+class _Names:
+    """Names of bodies, joints and actuators."""
+
+    bodies: set[str] = field(default_factory=set)
+    joints: set[str] = field(default_factory=set)
+    actuators: set[str] = field(default_factory=set)
+
+    @classmethod
+    def of(cls, spec: mujoco.MjSpec) -> _Names:
+        return cls({body.name for body in spec.bodies}, {joint.name for joint in spec.joints}, {actuator.name for actuator in spec.actuators})
+
+    def add_missing(self, before: _Names, after: _Names) -> None:
+        self.bodies |= before.bodies - after.bodies
+        self.joints |= before.joints - after.joints
+        self.actuators |= before.actuators - after.actuators
+
+
 class _EnvScene:
     """Self-contained MuJoCo state for one env, isolated so a recompile never touches a sibling."""
 
@@ -151,6 +206,10 @@ class _EnvScene:
         self.dirty: bool = True
         self.orphans: bool = False
         self.deleted: bool = False
+        self.gone: list[mujoco.MjsBody] = []
+        self.hidden: set[str] = set()
+        self.left = _Names()
+        self.removed_at: float = -math.inf
         self.asset_cache = AssetCache()
         self.pending: list[tuple[str, mujoco.MjsBody]] = []
         self.mocap_names: dict[int, str] = {}
@@ -203,6 +262,8 @@ IN_WALL = [1.0]
 
 _LIBC = ctypes.CDLL('libc.so.6')
 
+_REMOVAL_SETTLE_S = 0.5
+
 
 def _release_deleted(scene: _EnvScene) -> None:
     """Free what deleted elements still hold: MjSpec.delete keeps an element's data until its spec is freed, so a scene
@@ -212,12 +273,39 @@ def _release_deleted(scene: _EnvScene) -> None:
     _LIBC.malloc_trim(0)
 
 
+def _delete_gone(scene: _EnvScene) -> None:
+    """Delete every removed body, with all that references it, in the time one MjSpec.delete takes, and note the names that left."""
+    if not scene.gone:
+        return
+    before = _Names.of(scene.spec)
+    frame = scene.spec.worldbody.add_frame()
+    for body in scene.gone:
+        body.set_frame(frame)
+    scene.spec.delete(frame)
+    scene.left.add_missing(before, _Names.of(scene.spec))
+    scene.gone.clear()
+    scene.deleted = True
+
+
+def _hide(model: mujoco.MjModel, names: set[str]) -> None:
+    """Take the named bodies and all below them out of sight and reach of cameras, rays and contacts in the compiled model."""
+    below = np.zeros(model.nbody, dtype=bool)
+    below[[body_id for name in names if (body_id := mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)) >= 0]] = True
+    for body_id in range(1, model.nbody):
+        below[body_id] |= below[model.body_parentid[body_id]]
+    geoms = np.flatnonzero(below[model.geom_bodyid])
+    model.geom_matid[geoms] = -1
+    model.geom_rgba[geoms, 3] = 0.0
+    model.geom_contype[geoms] = 0
+    model.geom_conaffinity[geoms] = 0
+
+
 def _drop_unused_assets(scene: _EnvScene) -> None:
     """Delete meshes and materials no geom uses any more, then the textures no material uses."""
     spec = scene.spec
     used_meshes = {geom.meshname for geom in spec.geoms}
     used_materials = {element.material for element in (*spec.geoms, *spec.sites, *spec.skins)}
-    gone: set[str] = set()
+    gone = scene.asset_cache.meshes.keys() - used_meshes
     for element in [*spec.meshes, *spec.materials]:
         used = used_meshes if isinstance(element, mujoco.MjsMesh) else used_materials
         if element.name not in used:
@@ -229,6 +317,23 @@ def _drop_unused_assets(scene: _EnvScene) -> None:
             gone.add(texture.name)
             spec.delete(texture)
     scene.asset_cache.forget(gone)
+
+
+def _drop_orphans(scene: _EnvScene) -> None:
+    """Delete what the bodies removed since the last call may have left unused, their asset names are free again."""
+    if not scene.orphans:
+        return
+    _drop_unused_assets(scene)
+    scene.orphans = False
+    scene.deleted = True
+
+
+def _compile(scene: _EnvScene) -> mujoco.MjModel:
+    """The model of the scene's spec with its meshes."""
+    spec = scene.spec.copy()
+    for name, mesh in scene.asset_cache.meshes.items():
+        mesh.add_to(spec, name)
+    return spec.compile()
 
 
 def _resolve_drive(scene: _EnvScene) -> None:
@@ -261,7 +366,7 @@ def _resolve_carry(scene: _EnvScene) -> None:
     for name, carry in list(scene.carried.items()):
         carry.body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
         carry.hand_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, carry.hand)
-        if carry.body_id < 0 or carry.hand_id < 0:
+        if carry.body_id < 0 or carry.hand_id < 0 or carry.hand in scene.left.bodies:
             del scene.carried[name]
             continue
         jnt_adr = int(model.body_jntadr[carry.body_id])
@@ -436,6 +541,9 @@ class SceneStore:
     ) -> str:
         """Append a body via body_builder(spec)->body, register its name, mark dirty, with velocity a heavy gravity-free body driven at that world-frame velocity, moving and comb bodies never colliding with each other, with dynamic_name a free body that gravity and contacts move, reported under that name."""
         scene = self._require(env_id)
+        _delete_gone(scene)
+        _drop_orphans(scene)
+        scene.removed_at = -math.inf
         body = body_builder(scene.spec)
         name = self._assign_name(scene, body)
         scene.names.add(name)
@@ -460,39 +568,40 @@ class SceneStore:
     def remove(self, env_id: int, name: str) -> bool:
         """Delete the named body from env_id's spec and mark dirty. Returns True on success."""
         scene = self._require(env_id)
-        if scene.pending:
-            self.recompile(env_id)
         key = sanitize_id(name)
         if key not in scene.names:
             return False
         if not self._detach_body(scene, key):
             return False
-        scene.names.discard(key)
-        scene.dirty = True
-        scene.orphans = True
+        self._note_removed(scene, {key})
         return True
 
     def remove_by_prefix(self, env_id: int, prefix: str) -> int:
         """Delete every registered body whose stored id starts with sanitize_id(prefix)."""
         scene = self._require(env_id)
-        if scene.pending:
-            self.recompile(env_id)
         key_prefix = sanitize_id(prefix) if prefix else ''
-        targets = [name for name in scene.names if name.startswith(key_prefix)]
-        removed = 0
-        for name in targets:
-            if self._detach_body(scene, name):
-                scene.names.discard(name)
-                removed += 1
+        removed = {name for name in scene.names if name.startswith(key_prefix) and self._detach_body(scene, name)}
         if removed:
-            scene.dirty = True
-            scene.orphans = True
-        return removed
+            self._note_removed(scene, removed)
+        return len(removed)
 
-    def compile_dirty(self) -> None:
-        """Recompile every env whose spec changed since its last compile."""
-        for env_id in self._envs:
-            self._compile_if_dirty(env_id)
+    @staticmethod
+    def _note_removed(scene: _EnvScene, names: set[str]) -> None:
+        scene.names -= names
+        scene.pending = [(name, body) for name, body in scene.pending if name not in names]
+        if scene.model is not None:
+            _hide(scene.model, names)
+            scene.hidden |= names
+            scene.model_edits += 1
+        scene.removed_at = time.monotonic()
+        scene.dirty = True
+        scene.orphans = True
+
+    def compile_dirty(self, *, idle: bool = False) -> None:
+        """Recompile every env whose spec changed since its last compile, when idle only once its removals have settled or a body was added."""
+        for env_id, scene in self._envs.items():
+            if not idle or time.monotonic() - scene.removed_at >= _REMOVAL_SETTLE_S:
+                self._compile_if_dirty(env_id)
 
     def _compile_if_dirty(self, env_id: int) -> None:
         if not self._envs[env_id].dirty:
@@ -508,20 +617,18 @@ class SceneStore:
         old_model = scene.model
         old_data = scene.data
 
-        if scene.orphans:
-            _drop_unused_assets(scene)
-            scene.orphans = False
-            scene.deleted = True
+        _delete_gone(scene)
+        _drop_orphans(scene)
         rejected: ValueError | None = None
         _mirror_carry(scene)
         try:
-            new_model = scene.spec.compile()
+            new_model = _compile(scene)
         except ValueError as exc:
             if not scene.pending and not scene.asset_cache.uncommitted:
                 raise
-            rejected = exc
+            rejected = ValueError(f'{", ".join(name for name, _ in scene.pending)}: {exc}')
             self._drop_pending(scene)
-            new_model = scene.spec.compile()
+            new_model = _compile(scene)
         scene.pending.clear()
         scene.asset_cache.commit()
         if scene.deleted:
@@ -529,16 +636,18 @@ class SceneStore:
         new_data = mujoco.MjData(new_model)
 
         if old_model is not None and old_data is not None:
-            _carry_state(old_model, old_data, new_model, new_data)
+            _carry_state(old_model, old_data, new_model, new_data, scene.left)
             mujoco.mj_forward(new_model, new_data)
 
         scene.model = new_model
         scene.data = new_data
         scene.dirty = False
+        scene.hidden.clear()
         scene.bone_ids.clear()
         scene.settle_ids.clear()
         _resolve_drive(scene)
         _resolve_carry(scene)
+        scene.left = _Names()
         if rejected is not None:
             raise RejectedBodies(str(rejected)) from rejected
 
@@ -725,8 +834,9 @@ class SceneStore:
         hand_geoms = _subtree_geoms(model, hand_id)
         found: dict[str, float] = {}
         for candidate in candidates:
-            body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, sanitize_id(candidate))
-            if body_id >= 0:
+            key = sanitize_id(candidate)
+            body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, key)
+            if body_id >= 0 and key not in scene.hidden:
                 found[candidate] = _gap(model, data, hand_geoms, np.flatnonzero(model.geom_bodyid == body_id), limit)
         return found
 
@@ -853,6 +963,7 @@ class SceneStore:
         """Give a pooled body count geomless mocap bodies of its own, in place of earlier ones and the skins bound to them, returns their names."""
         scene = self._require(env_id)
         self._drop_bones(scene, handle)
+        _delete_gone(scene)
         root = scene.mocap_names[handle]
         names = [f'{root}_bone{index}' for index in range(count)]
         for name in names:
@@ -937,7 +1048,7 @@ class SceneStore:
         for handle in [h for h, n in scene.mocap_names.items() if n == name]:
             self._drop_bones(scene, handle)
             del scene.mocap_names[handle]
-        scene.spec.delete(body)
+        scene.gone.append(body)
         scene.velocities.pop(name, None)
         scene.dynamic.pop(name, None)
         scene.carried.pop(name, None)
@@ -948,14 +1059,7 @@ class SceneStore:
         names = scene.bones.pop(handle, [])
         scene.bone_ids.pop(handle, None)
         scene.orphans = scene.orphans or bool(names)
-        gone = set(names)
-        for skin in list(scene.spec.skins):
-            if gone.intersection(skin.bodyname):
-                scene.spec.delete(skin)
-        for name in names:
-            body = scene.spec.body(name)
-            if body is not None:
-                scene.spec.delete(body)
+        scene.gone.extend(body for name in names if (body := scene.spec.body(name)) is not None)
 
     def _mocap_index(self, scene: _EnvScene, model: mujoco.MjModel, handle: int) -> int:
         name = scene.mocap_names[handle]
@@ -968,11 +1072,12 @@ def _carry_state(
     old_data: mujoco.MjData,
     new_model: mujoco.MjModel,
     new_data: mujoco.MjData,
+    left: _Names,
 ) -> None:
-    """Copy qpos/qvel by joint name and ctrl by actuator name for joints and actuators that survive the recompile."""
+    """Copy qpos/qvel by joint name and ctrl by actuator name for joints and actuators that survive the recompile, none for a name in left, which a new element may carry again."""
     for joint_id in range(new_model.njnt):
         name = mujoco.mj_id2name(new_model, mujoco.mjtObj.mjOBJ_JOINT, joint_id)
-        if name is None:
+        if name is None or name in left.joints:
             continue
         old_id = mujoco.mj_name2id(old_model, mujoco.mjtObj.mjOBJ_JOINT, name)
         if old_id < 0:
@@ -980,7 +1085,7 @@ def _carry_state(
         _copy_joint(old_model, old_data, old_id, new_model, new_data, joint_id)
     for actuator_id in range(new_model.nu):
         name = mujoco.mj_id2name(new_model, mujoco.mjtObj.mjOBJ_ACTUATOR, actuator_id)
-        if name is None:
+        if name is None or name in left.actuators:
             continue
         old_id = mujoco.mj_name2id(old_model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
         if old_id >= 0:
@@ -1037,6 +1142,7 @@ def parse_capture_size(value: str) -> tuple[int, int]:
 __all__ = [
     'AssetCache',
     'LoopRates',
+    'MeshAsset',
     'RejectedBodies',
     'SceneStore',
     'DEFAULT_CAPTURE_SIZE',

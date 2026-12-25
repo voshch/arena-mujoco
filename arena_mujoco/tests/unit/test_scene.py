@@ -1,11 +1,13 @@
 import gc
+import io
+import logging
 from pathlib import Path
 
 import mujoco
 import numpy as np
 import pytest
 
-from arena_mujoco.scene import _LIBC, MOVING_BODY_KG, LoopRates, RejectedBodies, SceneStore
+from arena_mujoco.scene import _LIBC, MOVING_BODY_KG, LoopRates, MeshAsset, RejectedBodies, SceneStore
 
 
 def _box(name: str, pos: tuple[float, float, float], free: bool = False):
@@ -376,3 +378,243 @@ def test_a_teleport_follows_servo_gains_switched_since_the_last_teleport(store: 
     model.actuator_biasprm[servo, 1:3] = (-100.0, -10.0)
     assert store.set_body_pose(0, 'arm', (2.0, 0.0, 3.0), (1.0, 0.0, 0.0, 0.0))
     assert data.qpos[elbow] == pytest.approx(0.4)
+
+
+def _add_part(spec: mujoco.MjSpec, name: str) -> mujoco.MjsBody:
+    body = spec.worldbody.add_body(name=name)
+    body.add_joint(name=f'{name}_hinge')
+    body.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.1, 0.0, 0.0])
+    spec.add_actuator(name=f'{name}_servo', trntype=mujoco.mjtTrn.mjTRN_JOINT, target=f'{name}_hinge')
+    spec.add_exclude(bodyname1=name, bodyname2='world')
+    return body
+
+
+def test_removed_bodies_take_what_references_them_and_leave_the_rest(store: SceneStore):
+    for name in ('old/a', 'old/b', 'new/a'):
+        store.add_body(0, lambda spec, name=name: _add_part(spec, name.replace('/', '_')))
+    store.recompile(0)
+    assert store.remove(0, 'old/a')
+    assert not store.remove(0, 'old/a')
+    assert store.remove_by_prefix(0, 'old/') == 1
+    store.compile_dirty()
+    model = store.get_model(0)
+    assert (model.nbody, model.nu, model.nexclude) == (2, 1, 1)
+    assert model.body(1).name == 'new_a'
+
+
+def test_a_name_removed_and_added_again_without_a_compile_between_is_the_new_body(store: SceneStore):
+    store.add_body(0, _box('crate', (0.0, 0.0, 1.0)))
+    store.recompile(0)
+    store.remove(0, 'crate')
+    store.add_body(0, _box('crate', (0.0, 0.0, 2.0)))
+    store.recompile(0)
+    assert store.get_model(0).nbody == 2
+    assert store.get_body_pose(0, 'crate')[0] == pytest.approx((0.0, 0.0, 2.0))
+
+
+def test_a_body_removed_before_its_first_compile_never_appears(store: SceneStore):
+    store.add_body(0, _box('crate', (0.0, 0.0, 1.0)))
+    store.remove(0, 'crate')
+    store.compile_dirty()
+    assert store.get_model(0).nbody == 1
+
+
+def test_an_idle_server_compiles_a_row_of_removals_once_they_settle(store: SceneStore, monkeypatch: pytest.MonkeyPatch):
+    now = 100.0
+    monkeypatch.setattr('time.monotonic', lambda: now)
+    store.add_body(0, _box('crate', (0.0, 0.0, 1.0)))
+    store.recompile(0)
+    model, data = store.get_model(0), store.get_data(0)
+    above, down, hit = np.array([0.0, 0.0, 3.0]), np.array([0.0, 0.0, -1.0]), np.zeros(1, dtype=np.int32)
+    assert mujoco.mj_ray(model, data, above, down, None, 1, -1, hit, None) == pytest.approx(1.9)
+    store.remove(0, 'crate')
+    store.compile_dirty(idle=True)
+    assert store.get_model(0).nbody == 2
+    assert mujoco.mj_ray(model, data, above, down, None, 1, -1, hit, None) == pytest.approx(6.0)
+    camera = mujoco.MjvCamera()
+    scene = mujoco.MjvScene(model, maxgeom=100)
+    mujoco.mjv_updateScene(model, data, mujoco.MjvOption(), None, camera, mujoco.mjtCatBit.mjCAT_ALL, scene)
+    assert all(geom.objtype != mujoco.mjtObj.mjOBJ_GEOM or model.geom_bodyid[geom.objid] == 0 for geom in scene.geoms[: scene.ngeom])
+    now += 1.0
+    store.compile_dirty(idle=True)
+    assert store.get_model(0).nbody == 1
+
+
+def test_emptying_a_large_scene_costs_no_deletion_per_mesh(store: SceneStore, monkeypatch: pytest.MonkeyPatch):
+    corners = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float64)
+
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        body = spec.worldbody.add_body(name='shelf')
+        for index in range(50):
+            body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=store.asset_cache(0).add_mesh(('part', index), MeshAsset((1.0, 1.0, 1.0), vertices=(corners * (1 + index)).ravel())))
+        return body
+
+    store.add_body(0, build)
+    store.recompile(0)
+    assert store.get_model(0).nmesh == 50
+    assert not store.get_spec(0).meshes
+    store.remove(0, 'shelf')
+    store.compile_dirty()
+    assert store.get_model(0).nmesh == 0
+    assert not store.asset_cache(0).meshes
+
+
+def test_a_broken_addition_is_dropped_by_name_when_another_body_is_removed(store: SceneStore):
+    lines = io.StringIO()
+    handler = logging.StreamHandler(lines)
+    logging.getLogger('arena_mujoco.scene').addHandler(handler)
+    store.add_body(0, _box('kept', (0.0, 0.0, 1.0)))
+    store.add_body(0, _box('leaving', (1.0, 0.0, 1.0)))
+    store.recompile(0)
+    store.add_body(0, _flat_box)
+    store.remove(0, 'leaving')
+    store.compile_dirty()
+    logging.getLogger('arena_mujoco.scene').removeHandler(handler)
+    model = store.get_model(0)
+    assert [model.body(index).name for index in range(model.nbody)] == ['world', 'kept']
+    assert 'flat' in lines.getvalue()
+
+
+def test_what_stays_keeps_its_state_when_a_world_leaves(store: SceneStore):
+    for index in range(20):
+        store.add_body(0, _box(f'world/wall{index}', (5.0 + index, 0.0, 1.0)))
+    store.add_body(0, _box('robot', (0.0, 0.0, 1.0), free=True))
+    store.add_body(0, _box('cup', (0.0, 0.25, 1.0)))
+    handle = store.alloc_mocap(0, 1)[0]
+    (bone,) = store.set_bones(0, handle, 1)
+
+    def wear(spec: mujoco.MjSpec, _body: mujoco.MjsBody) -> None:
+        skin = spec.add_skin(name='shirt')
+        skin.vert, skin.face = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2]
+        skin.bodyname, skin.bindpos, skin.bindquat = [bone], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]
+        skin.vertid, skin.vertweight = [[0, 1, 2]], [[1.0, 1.0, 1.0]]
+
+    store.edit_mocap(0, handle, wear)
+    store.recompile(0)
+    assert store.attach(0, 'robot', ['cup'], 0.2) == 'cup'
+    assert store.set_body_pose(0, 'robot', (0.0, 0.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+    store.get_data(0).qvel[:3] = (0.5, 0.0, 0.0)
+    store.step(1)
+    robot, cup, speed = store.get_body_pose(0, 'robot'), store.get_body_pose(0, 'cup'), store.get_data(0).qvel.copy()
+    assert store.remove_by_prefix(0, 'world/') == 20
+    store.compile_dirty()
+    assert store.get_model(0).nskin == 1
+    assert store.get_data(0).qvel == pytest.approx(speed)
+    for name, before in (('robot', robot), ('cup', cup)):
+        assert np.hstack(store.get_body_pose(0, name)) == pytest.approx(np.hstack(before), abs=1e-3)
+    store.step(10)
+    offset = np.subtract(store.get_body_pose(0, 'cup')[0], store.get_body_pose(0, 'robot')[0])
+    assert offset == pytest.approx((0.0, 0.25, 0.0), abs=2e-3)
+
+
+def test_an_addition_removed_beside_a_broken_one_is_dropped_once(store: SceneStore):
+    cache = store.asset_cache(0)
+    corners = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float64).ravel()
+
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        body = spec.worldbody.add_body(name='shelf')
+        material = cache.add(('rgba', 'oak'), spec.add_material(name='oak'))
+        body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=cache.add_mesh(('part', 0), MeshAsset((1.0, 1.0, 1.0), vertices=corners)), material=material)
+        return body
+
+    store.add_body(0, build)
+    store.remove(0, 'shelf')
+    store.add_body(0, _flat_box)
+    store.compile_dirty()
+    store.add_body(0, build)
+    store.recompile(0)
+    model = store.get_model(0)
+    assert (model.nbody, model.nmesh, model.nmat) == (2, 1, 1)
+
+
+@pytest.mark.parametrize('tick', [False, True])
+def test_a_body_added_again_starts_at_its_own_pose(store: SceneStore, tick: bool):
+    store.add_body(0, _box('cup', (0.0, 0.0, 1.0)), dynamic_name='cup')
+    store.compile_dirty()
+    store.set_body_pose(0, 'cup', (3.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0))
+    store.get_data(0).qvel[:] = 0.5
+    store.remove(0, 'cup')
+    if tick:
+        store.compile_dirty(idle=True)
+    store.add_body(0, _box('cup', (-2.0, 0.0, 1.0)), dynamic_name='cup')
+    store.compile_dirty()
+    assert store.get_body_pose(0, 'cup')[0] == pytest.approx((-2.0, 0.0, 1.0))
+    assert not store.get_data(0).qvel.any()
+
+
+@pytest.mark.parametrize('tick', [False, True])
+def test_a_robot_added_again_starts_in_its_own_state(store: SceneStore, tick: bool):
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        base = spec.worldbody.add_body(name='robot', pos=[0.0, 0.0, 1.0])
+        base.add_freejoint().name = 'robot_free'
+        base.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.1, 0.1, 0.1])
+        arm = base.add_body(name='robot_arm', pos=[0.0, 0.0, 0.2])
+        arm.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.05, 0.05, 0.05])
+        arm.add_joint(name='robot_elbow', type=mujoco.mjtJoint.mjJNT_HINGE)
+        motor = spec.add_actuator(name='robot_motor', trntype=mujoco.mjtTrn.mjTRN_JOINT, target='robot_elbow')
+        motor.gainprm[0] = 1.0
+        return base
+
+    def spawn() -> None:
+        store.add_body(0, build)
+        store.hold_body(0, store.get_spec(0).body('robot'))
+
+    spawn()
+    store.add_body(0, _box('cup', (0.0, 0.3, 1.2)))
+    store.recompile(0)
+    assert store.attach(0, 'robot_arm', ['cup'], 0.5) == 'cup'
+    store.set_body_pose(0, 'robot', (3.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0))
+    model, data = store.get_model(0), store.get_data(0)
+    data.qpos[model.joint('robot_elbow').qposadr] = 0.7
+    data.qvel[:] = 0.5
+    data.ctrl[:] = 2.0
+    store.remove_by_prefix(0, 'robot')
+    if tick:
+        store.compile_dirty(idle=True)
+    spawn()
+    store.recompile(0)
+    model, data = store.get_model(0), store.get_data(0)
+    assert store.get_body_pose(0, 'robot')[0] == pytest.approx((0.0, 0.0, 1.0))
+    assert data.qpos[model.joint('robot_elbow').qposadr] == pytest.approx(0.0)
+    assert not data.qvel.any()
+    assert not data.ctrl.any()
+    assert data.eq_active.all()
+    assert store.detach(0, 'robot_arm') == []
+
+
+@pytest.mark.parametrize('tick', [False, True])
+def test_a_robot_with_meshes_is_added_again_under_its_name(store: SceneStore, tick: bool):
+    corners = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float64).ravel()
+
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        robot = mujoco.MjSpec()
+        robot.add_mesh(name='hull', uservert=corners)
+        robot.add_material(name='paint')
+        robot.worldbody.add_body(name='base').add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname='hull', material='paint')
+        spec.attach(robot, prefix='robot_', frame=spec.worldbody.add_frame())
+        return spec.body('robot_base')
+
+    store.add_body(0, build)
+    store.add_body(0, _box('crate', (2.0, 0.0, 1.0)))
+    store.recompile(0)
+    for _ in range(2):
+        store.remove(0, 'robot_base')
+        if tick:
+            store.compile_dirty(idle=True)
+        store.add_body(0, build)
+        store.recompile(0)
+        model = store.get_model(0)
+        assert (model.nbody, model.nmesh, model.nmat) == (3, 1, 1)
+
+
+def test_an_addition_ends_the_wait_for_more_removals(store: SceneStore):
+    store.add_body(0, _box('old', (0.0, 0.0, 1.0)))
+    store.recompile(0)
+    store.remove(0, 'old')
+    store.compile_dirty(idle=True)
+    before = store.get_model(0)
+    store.add_body(0, _box('new', (1.0, 0.0, 1.0)))
+    store.compile_dirty(idle=True)
+    model = store.get_model(0)
+    assert model is not before
+    assert [model.body(index).name for index in range(model.nbody)] == ['world', 'new']

@@ -161,8 +161,7 @@ def _drop(spec: mujoco.MjSpec, obj: _Object) -> None:
 
 
 def forget_articulated(env_id: int, name: str) -> None:
-    """Drop the drives and contact excludes of the objects a DeletePrims name removes (a trailing / removes by prefix), before their bodies leave the spec."""
-    spec = get_scene_store().get_spec(env_id)
+    """Forget the objects a DeletePrims name removes (a trailing / removes by prefix), their drives and contact excludes leave the spec with their bodies."""
     stem = name.removesuffix('/')
     key = sanitize_id(stem) if stem else ''
 
@@ -170,9 +169,7 @@ def forget_articulated(env_id: int, name: str) -> None:
         return item.startswith(key) if name.endswith('/') else item == key
 
     for item in [item for item in _objects if item[0] == env_id and removed(item[1])]:
-        obj = _objects.pop(item)
-        if spec is not None:
-            _drop(spec, obj)
+        del _objects[item]
 
 
 def _abandon(env_id: int, obj: _Object, reason: object, name: str) -> None:

@@ -275,7 +275,7 @@ def test_prim_scale_edit_resizes_boxes_and_meshes(store: SceneStore, tmp_path: P
     before = store.get_model(0)
 
     def resize(scale: tuple[float, float, float]):
-        return lambda spec, body: scale_body(spec, cache, body, scale)
+        return lambda _, body: scale_body(cache, body, scale)
 
     assert store.edit_body(0, 'crate', resize((2.0, 1.0, 0.5)))
     assert store.edit_body(0, 'table', resize((2.0, 2.0, 2.0)))
