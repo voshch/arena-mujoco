@@ -214,7 +214,7 @@ class MujocoController(SceneNode):
             try:
                 self._viewer = _mj_viewer.launch_passive(*frame)
             except Exception as exc:  # noqa: BLE001 - no display, fall back to headless
-                self.get_logger().warn(f'MuJoCo viewer unavailable, continuing headless: {exc}')
+                self.get_logger().warning(f'MuJoCo viewer unavailable, continuing headless: {exc}')
                 self._headless = True
                 return
             self._viewer.opt.geomgroup[CEILING_GROUP] = 0
