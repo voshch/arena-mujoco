@@ -2,6 +2,8 @@
 
 MuJoCo simulation backend for Arena-Rosnav. Selects with `sim:=mujoco`.
 
+![Hospital ward in MuJoCo](https://arena-rosnav.org/static/media/docs/sims/mujoco.webp)
+
 This repository is the optional MuJoCo feature, a submodule of Arena. Install it with `arena feature mujoco install`, which checks it out, installs its system dependencies through rosdep and VirtualGL, syncs its Python dependencies into the venv and rebuilds. Installing or updating the `gazebo` or `isaac` feature installs it too, since both can run on its physics (`sim.physics:=mujoco`). `arena feature mujoco uninstall` removes it again, and refuses while `gazebo` or `isaac` is installed.
 
 Two packages live here:
