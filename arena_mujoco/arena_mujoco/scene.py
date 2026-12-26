@@ -270,7 +270,6 @@ def _release_deleted(scene: _EnvScene) -> None:
     that swaps pedestrians' skins grows by every skin it ever wore. A copy carries only the live elements."""
     scene.spec = scene.spec.copy()
     scene.deleted = False
-    _LIBC.malloc_trim(0)
 
 
 def _delete_gone(scene: _EnvScene) -> None:
@@ -648,6 +647,8 @@ class SceneStore:
         _resolve_drive(scene)
         _resolve_carry(scene)
         scene.left = _Names()
+        del old_model, old_data
+        _LIBC.malloc_trim(0)
         if rejected is not None:
             raise RejectedBodies(str(rejected)) from rejected
 

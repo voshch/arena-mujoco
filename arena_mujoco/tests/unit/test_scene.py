@@ -258,9 +258,13 @@ def test_comb_and_moving_boxes_pass_through_each_other_but_plain_boxes_keep_defa
     assert contacts('crate') == (1, 1)
 
 
-def _rss_mb() -> float:
+def _trimmed_rss_mb() -> float:
     gc.collect()
     _LIBC.malloc_trim(0)
+    return _rss_mb()
+
+
+def _rss_mb() -> float:
     return next(int(line.split()[1]) for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('VmRSS')) / 1024
 
 
@@ -284,11 +288,11 @@ def test_redressing_a_pooled_body_frees_the_skins_it_wore(store: SceneStore):
         store.recompile(0)
 
     dress()
-    before = _rss_mb()
+    before = _trimmed_rss_mb()
     for _ in range(12):
         dress()
     assert len(store.get_spec(0).skins) == 1
-    assert _rss_mb() - before < 8.0  # each skin holds ~2.4 MB: kept after delete, 12 rounds grow ~30 MB
+    assert _trimmed_rss_mb() - before < 8.0  # each skin holds ~2.4 MB: kept after delete, 12 rounds grow ~30 MB
 
 
 def test_discarding_a_spawn_frees_what_it_added(store: SceneStore):
@@ -309,12 +313,12 @@ def test_discarding_a_spawn_frees_what_it_added(store: SceneStore):
         store.discard_pending(0)
 
     spawn()
-    before = _rss_mb()
+    before = _trimmed_rss_mb()
     for _ in range(12):
         spawn()
     assert not store.find(0, 'hulled')
     assert not store.get_spec(0).meshes
-    assert _rss_mb() - before < 8.0
+    assert _trimmed_rss_mb() - before < 8.0
 
 
 def test_loop_rates_default_to_one_render_per_tick():
@@ -618,3 +622,21 @@ def test_an_addition_ends_the_wait_for_more_removals(store: SceneStore):
     model = store.get_model(0)
     assert model is not before
     assert [model.body(index).name for index in range(model.nbody)] == ['world', 'new']
+
+
+def test_a_compile_hands_the_memory_it_freed_back(store: SceneStore):
+    cache = store.asset_cache(0)
+    side = np.linspace(0.0, 1.0, 200)
+    grid = np.stack([*(axis.ravel() for axis in np.meshgrid(side, side)), np.zeros(side.size**2)], axis=1)
+
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        body = spec.worldbody.add_body(name='shelf')
+        for index in range(60):
+            bumps = grid + np.random.default_rng(index).random(grid.shape) * 0.1
+            body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=cache.add_mesh(('part', index), MeshAsset((1.0, 1.0, 1.0), vertices=bumps.ravel())))
+        return body
+
+    store.add_body(0, build)
+    store.recompile(0)
+    held = _rss_mb()
+    assert held - _trimmed_rss_mb() < 10.0
