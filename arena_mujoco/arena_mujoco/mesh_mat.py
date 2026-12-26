@@ -23,6 +23,7 @@ from arena_simulation_setup.utils.material import TILE_M, MdlUtil
 from PIL import Image
 
 from arena_assets import hulls
+from arena_assets.utils.mesh_io import collada_meter, load_in_meters
 from arena_mujoco.lights import glow_material
 from arena_mujoco.scene import AssetCache, MeshAsset
 
@@ -150,9 +151,15 @@ def clean() -> None:
                 shutil.rmtree(path) if path.is_dir() else path.unlink()
 
 
+def _parts_variant(sources: Sequence[Path], texture_px: int) -> str:
+    """Cache variant of converted parts: the texture size, and the collada unit of a source not in meters."""
+    units = [str(meter) for source in sources if (meter := collada_meter(source)) != 1.0]
+    return '|'.join([str(texture_px), *units])
+
+
 def cached_parts(sources: Sequence[Path], build: Callable[[], list[PartGroup]], texture_px: int = _MAX_TEXTURE_PX) -> tuple[MeshPart, ...]:
     """Parts of build() written once per content of sources under the mesh cache, read back from disk afterwards."""
-    out_dir = cache_entry(sources, str(texture_px), 'parts.json', lambda stage, stem: _write_parts(stage, stem, build(), texture_px))
+    out_dir = cache_entry(sources, _parts_variant(sources, texture_px), 'parts.json', lambda stage, stem: _write_parts(stage, stem, build(), texture_px))
     return tuple(
         MeshPart(
             file=str(out_dir / entry['file']),
@@ -186,7 +193,7 @@ def _write_parts(out_dir: Path, stem: str, groups: list[PartGroup], texture_px: 
 
 def needs_conversion(path: Path) -> bool:
     """True when `mesh_parts` still has to convert path."""
-    return not _loads_natively(str(path)) and not is_cached([path], str(_MAX_TEXTURE_PX), 'parts.json')
+    return not _loads_natively(str(path)) and not is_cached([path], _parts_variant([path], _MAX_TEXTURE_PX), 'parts.json')
 
 
 def _converted_parts(source: Path) -> tuple[MeshPart, ...]:
@@ -214,7 +221,7 @@ def _trimesh_groups(source: Path) -> list[PartGroup]:
     import trimesh
     import trimesh.visual
 
-    loaded = trimesh.load(str(source))
+    loaded = load_in_meters(source)
     meshes = loaded.dump(concatenate=False) if isinstance(loaded, trimesh.Scene) else [loaded]
     meshes = [mesh for mesh in meshes if isinstance(mesh, trimesh.Trimesh) and len(mesh.faces)]
     oversized = sum(len(mesh.faces) for mesh in meshes) > _MAX_MESH_FACES

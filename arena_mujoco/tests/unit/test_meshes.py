@@ -57,6 +57,32 @@ def _textured_glb(tmp_path: Path) -> str:
     return str(path)
 
 
+def _collada_triangle(path: Path, meter: str) -> str:
+    path.write_text(
+        f'''<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><unit name="unit" meter="{meter}"/><up_axis>Z_UP</up_axis></asset>
+  <library_geometries><geometry id="g"><mesh>
+    <source id="p"><float_array id="pa" count="9">0 0 0 90 0 0 0 25 25</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <triangles count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles>
+  </mesh></geometry></library_geometries>
+  <library_visual_scenes><visual_scene id="s"><node id="n"><instance_geometry url="#g"/></node></visual_scene></library_visual_scenes>
+  <scene><instance_visual_scene url="#s"/></scene>
+</COLLADA>
+'''
+    )
+    return str(path)
+
+
+@pytest.mark.parametrize(('meter', 'extents'), [('0.001', [0.09, 0.025, 0.025]), ('1', [90.0, 25.0, 25.0])])
+def test_a_collada_mesh_is_converted_at_the_size_its_unit_declares(tmp_path: Path, meter: str, extents: list[float]):
+    parts = mesh_parts(_collada_triangle(tmp_path / f'camera_{meter}.dae', meter))
+    points = np.array([[float(x) for x in line.split()[1:4]] for part in parts for line in Path(part.file).read_text().splitlines() if line.startswith('v ')])
+    assert np.ptp(points, axis=0) == pytest.approx(extents)
+
+
 def test_converted_mesh_has_one_part_per_material(tmp_path: Path):
     parts = mesh_parts(_two_material_glb(tmp_path))
     assert sorted(part.rgba for part in parts) == [pytest.approx(_GREEN, abs=0.01), pytest.approx(_RED, abs=0.01)]

@@ -151,7 +151,7 @@ An obstacle collides as the [convex pieces](../arena_assets/README.md#collision-
 
 ### Meshes (`mesh_mat.mesh_parts`)
 
-MuJoCo reads OBJ, MSH and STL up to 200000 faces itself. Every other file goes through trimesh once: the scene is split per material into `<stem>_<digest>_<n>.obj` parts (plus a PNG per textured part, 1024 px at most) under `$ARENA_DATA_DIR/cache/mujoco/<digest>/`, keyed by the content of the file and the images beside it, with a `parts.json` manifest that later processes reuse. `arena_mujoco.prepare` converts meshes and pedestrian rigs in processes of its own before the spawn asks for them, and drops entries nobody read for 30 days. A file above 200000 faces becomes one convex hull per sub-mesh. Parts keep the diffuse color the file declares. A file that declares none (plain STL) leaves the geom's own color alone, so a URDF `<material>` still applies.
+MuJoCo reads OBJ, MSH and STL up to 200000 faces itself. Every other file goes through trimesh once: the scene is scaled to meters by the `<unit>` a COLLADA file declares, split per material into `<stem>_<digest>_<n>.obj` parts (plus a PNG per textured part, 1024 px at most) under `$ARENA_DATA_DIR/cache/mujoco/<digest>/`, keyed by the content of the file and the images beside it, with a `parts.json` manifest that later processes reuse. `arena_mujoco.prepare` converts meshes and pedestrian rigs in processes of its own before the spawn asks for them, and drops entries nobody read for 30 days. A file above 200000 faces becomes one convex hull per sub-mesh. Parts keep the diffuse color the file declares. A file that declares none (plain STL) leaves the geom's own color alone, so a URDF `<material>` still applies.
 
 ### When the scene recompiles
 
