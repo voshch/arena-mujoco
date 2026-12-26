@@ -1,3 +1,4 @@
+import ctypes
 import gc
 import io
 import logging
@@ -259,14 +260,24 @@ def test_comb_and_moving_boxes_pass_through_each_other_but_plain_boxes_keep_defa
     assert contacts('crate') == (1, 1)
 
 
-def _trimmed_rss_mb() -> float:
+class _Mallinfo2(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_size_t) for name in ('arena', 'ordblks', 'smblks', 'hblks', 'hblkhd', 'usmblks', 'fsmblks', 'uordblks', 'fordblks', 'keepcost')]
+
+
+_LIBC.mallinfo2.restype = _Mallinfo2
+_LIBC.malloc.restype = ctypes.c_void_p
+
+
+def _allocated_mb() -> float:
+    """What malloc has handed out and not got back, whatever of it is resident."""
     gc.collect()
-    _LIBC.malloc_trim(0)
-    return _rss_mb()
+    info = _LIBC.mallinfo2()
+    return (info.uordblks + info.hblkhd) / 2**20
 
 
-def _rss_mb() -> float:
-    return next(int(line.split()[1]) for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('VmRSS')) / 1024
+def _held_mb() -> float:
+    """The process's own pages, in memory or swapped out."""
+    return sum(int(line.split()[1]) for line in Path('/proc/self/status').read_text().splitlines() if line.startswith(('RssAnon', 'VmSwap'))) / 1024
 
 
 def test_redressing_a_pooled_body_frees_the_skins_it_wore(store: SceneStore):
@@ -289,11 +300,11 @@ def test_redressing_a_pooled_body_frees_the_skins_it_wore(store: SceneStore):
         store.recompile(0)
 
     dress()
-    before = _trimmed_rss_mb()
+    before = _allocated_mb()
     for _ in range(12):
         dress()
     assert len(store.get_spec(0).skins) == 1
-    assert _trimmed_rss_mb() - before < 8.0  # each skin holds ~2.4 MB: kept after delete, 12 rounds grow ~30 MB
+    assert _allocated_mb() - before < 8.0  # each skin holds ~2.4 MB: kept after delete, 12 rounds grow ~30 MB
 
 
 def test_discarding_a_spawn_frees_what_it_added(store: SceneStore):
@@ -314,12 +325,12 @@ def test_discarding_a_spawn_frees_what_it_added(store: SceneStore):
         store.discard_pending(0)
 
     spawn()
-    before = _trimmed_rss_mb()
+    before = _allocated_mb()
     for _ in range(12):
         spawn()
     assert not store.find(0, 'hulled')
     assert not store.get_spec(0).meshes
-    assert _trimmed_rss_mb() - before < 8.0
+    assert _allocated_mb() - before < 8.0
 
 
 def test_loop_rates_default_to_one_render_per_tick():
@@ -625,22 +636,17 @@ def test_an_addition_ends_the_wait_for_more_removals(store: SceneStore):
     assert [model.body(index).name for index in range(model.nbody)] == ['world', 'new']
 
 
-def test_a_compile_hands_the_memory_it_freed_back(store: SceneStore):
-    cache = store.asset_cache(0)
-    side = np.linspace(0.0, 1.0, 200)
-    grid = np.stack([*(axis.ravel() for axis in np.meshgrid(side, side)), np.zeros(side.size**2)], axis=1)
-
-    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
-        body = spec.worldbody.add_body(name='shelf')
-        for index in range(60):
-            bumps = grid + np.random.default_rng(index).random(grid.shape) * 0.1
-            body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=cache.add_mesh(('part', index), MeshAsset((1.0, 1.0, 1.0), vertices=bumps.ravel())))
-        return body
-
-    store.add_body(0, build)
+def test_a_compile_hands_freed_memory_back(store: SceneStore):
+    blocks = [ctypes.c_void_p(_LIBC.malloc(65536)) for _ in range(1600)]
+    for block in blocks:
+        ctypes.memset(block, 1, 65536)
+    for block in blocks[:-1]:
+        _LIBC.free(block)
+    held = _held_mb()
+    store.add_body(0, _box('crate', (0.0, 0.0, 1.0)))
     store.recompile(0)
-    held = _rss_mb()
-    assert held - _trimmed_rss_mb() < 10.0
+    assert held - _held_mb() > 80.0
+    _LIBC.free(blocks[-1])
 
 
 def _half_body(spec: mujoco.MjSpec) -> None:
