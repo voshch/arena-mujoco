@@ -109,3 +109,40 @@ def test_a_step_window_publishes_the_clock_at_every_ros_period(controller):
         listener.destroy_node()
     assert ok
     assert stamps == pytest.approx([start + 0.01 * k for k in range(1, 9)])
+
+
+@pytest.mark.parametrize('paused', [True, False])
+def test_a_step_builds_a_world_at_rest_only_in_an_unpaused_sim(controller, paused: bool) -> None:
+    from std_srvs.srv import Trigger
+
+    node, store = controller
+    store.ensure_env(7)
+    model = store.get_model(7)
+    (node._cb_pause if paused else node._cb_unpause)(Trigger.Request(), Trigger.Response())
+    store.add_body(7, lambda spec: spec.worldbody.add_body(name='leaf'))
+    before = store.time
+    assert node._step_n(10) > before
+    assert (store.get_model(7) is model) is paused
+
+
+def test_a_robot_that_joins_a_paused_env_between_two_steps_is_in_the_second(controller) -> None:
+    import mujoco
+    from std_srvs.srv import Trigger
+
+    def robot(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        body = spec.worldbody.add_body(name='robot', pos=[0.0, 0.0, 5.0])
+        body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.1, 0.1, 0.1])
+        body.add_freejoint()
+        return body
+
+    node, store = controller
+    store.ensure_env(7)
+    model = store.get_model(7)
+    node._cb_pause(Trigger.Request(), Trigger.Response())
+    store.add_body(7, lambda spec: spec.worldbody.add_body(name='leaf'))
+    node._step_n(10)
+    assert store.get_model(7) is model
+    store.add_body(7, robot)
+    node._step_n(10)
+    assert store.get_model(7).nbody == model.nbody + 2
+    assert store.get_data(7).body('robot').xpos[2] < 5.0

@@ -15,6 +15,7 @@ from arena_robots.Sensor import SensorSpec
 from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
 from arena_mujoco.drives import JointDrive, joint_drives
+from arena_mujoco.gather import get_gather
 from arena_mujoco.mesh_mat import MeshPart, mesh_parts, part_material
 from arena_mujoco.rollers import add_rollers, apply_friction, declared_friction, roller_wheels
 from arena_mujoco.scene import AssetCache, RejectedBodies, sanitize_id
@@ -402,13 +403,14 @@ def _attach_robot(
     return base
 
 
-def _spawn_urdf_cb(
-    request: SpawnUrdf.Request,
-    response: SpawnUrdf.Response,
-) -> SpawnUrdf.Response:
+class _UnspawnableRobot(RuntimeError):
+    """The robot is in the spec but what its joints and sensors need cannot be added."""
+
+
+def _add_robot(request: SpawnUrdf.Request) -> tuple[RobotEntry, list[str]]:
+    """Attach the robot with its drives and sensors to the env's spec, returns its entry and joint names."""
     store = get_scene_store()
     env_id = int(request.env_id)
-    store.ensure_env(env_id)
 
     compat_path, command_interfaces, sensors = _mujoco_compat(request.urdf_path)
     robot_spec = mujoco.MjSpec.from_file(compat_path)
@@ -468,6 +470,27 @@ def _spawn_urdf_cb(
     try:
         hooks.fire_pre_compile(env_id, captured['spec'], captured['root'], entry, list(joint_names))
     except ValueError as exc:
+        raise _UnspawnableRobot(str(exc)) from exc
+    return entry, list(joint_names)
+
+
+def _enter_robot(request: SpawnUrdf.Request, entry: RobotEntry, joint_names: list[str]) -> None:
+    """Register the robot of the built model and set up its topics."""
+    env_id = int(request.env_id)
+    _robots[(env_id, request.name)] = entry
+    hooks.fire_post_spawn(env_id, request.name, entry, joint_names)
+
+
+def _spawn_urdf_cb(
+    request: SpawnUrdf.Request,
+    response: SpawnUrdf.Response,
+) -> SpawnUrdf.Response:
+    store = get_scene_store()
+    env_id = int(request.env_id)
+    store.ensure_env(env_id)
+    try:
+        entry, joint_names = _add_robot(request)
+    except _UnspawnableRobot as exc:
         store.discard_pending(env_id)
         hooks.get_node().get_logger().error(f'robot {request.name!r} not spawned: {exc}')
         return response
@@ -477,10 +500,19 @@ def _spawn_urdf_cb(
         hooks.get_node().get_logger().error(f'robot {request.name!r} not spawned: {exc}')
         return response
 
-    _robots[(env_id, request.name)] = entry
-    hooks.fire_post_spawn(env_id, request.name, entry, list(joint_names))
+    _enter_robot(request, entry, joint_names)
+    response.path = entry.prim_name
+    return response
 
-    response.path = prim_name
+
+async def _share_urdf(request: SpawnUrdf.Request, response: SpawnUrdf.Response) -> SpawnUrdf.Response:
+    env_id = int(request.env_id)
+    get_scene_store().ensure_env(env_id)
+    gather = get_gather()
+    robot: list[tuple[RobotEntry, list[str]]] = []
+    if gather is None or await gather.add(env_id, lambda: robot.append(_add_robot(request)) or True, lambda: _enter_robot(request, *robot[0])) is None:
+        return _spawn_urdf_cb(request, response)
+    response.path = robot[0][0].prim_name
     return response
 
 
@@ -506,6 +538,7 @@ spawn_urdf_service = Service(
     srv_type=SpawnUrdf,
     srv_name='mujoco/SpawnUrdf',
     callback=_spawn_urdf_cb,
+    shared=_share_urdf,
 )
 
 __all__ = ['frame_body', 'get_robot', 'robot_body', 'spawn_urdf_service']

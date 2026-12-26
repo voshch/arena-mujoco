@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -22,7 +23,7 @@ from arena_mujoco.scene import MOCAP_CAPSULE_SUFFIX, RejectedBodies
 from .utils import Service
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
 _POOL_SIZE = 64
 
@@ -35,6 +36,8 @@ _env_pool_allocated: set[int] = set()
 _env_free_handles: dict[int, list[int]] = {}
 
 _dressed: dict[tuple[int, int], str] = {}
+
+_kept: dict[tuple[int, int], str] = {}
 
 _rigs: dict[tuple[int, int], Rig] = {}
 
@@ -210,14 +213,24 @@ def place_pedestrian(name: str, pose: Pose, teleport: bool = False) -> bool:
 
 def update_pedestrians(pedestrians: Sequence[Pedestrian]) -> None:
     """Move spawned pedestrians to their poses and pose their bones from the wire's body pose (from a clip without one), first dressing each in the actor its model_uri names (read once per name)."""
+    _dress_named(pedestrians)
+    _pose(pedestrians)
+
+
+def _dress_named(pedestrians: Sequence[Pedestrian], kept: Mapping[tuple[int, int], str] | None = None, unbuilt: Iterable[int] = ()) -> None:
+    """Dress pedestrians in the actors they name for the first time and kept bodies in theirs, one build for all of an env, which the envs in unbuilt get either way."""
     store = context.get_scene_store()
-    changed: dict[int, list[int]] = {}
+    wanted = dict(kept or {})
     for pedestrian in pedestrians:
         entry = _registry.get(pedestrian.name)
         uri = pedestrian.model_uri
         if entry is None or not uri or _requested.get(pedestrian.name) == uri:
             continue
-        _requested[pedestrian.name] = uri
+        _requested[pedestrian.name] = wanted[entry] = uri
+    changed: dict[int, list[int]] = {env_id: [] for env_id in unbuilt}
+    for entry, uri in wanted.items():
+        if _kept.get(entry, uri) != uri:
+            del _kept[entry]
         rig = _actor(uri)
         worn = uri if rig is not None else ''
         if _dressed.get(entry, '') != worn:
@@ -232,7 +245,11 @@ def update_pedestrians(pedestrians: Sequence[Pedestrian]) -> None:
             for handle in handles:
                 _dress(env_id, handle, None)
                 _dressed[(env_id, handle)] = ''
+                _kept.pop((env_id, handle), None)
             store.recompile(env_id)
+
+
+def _pose(pedestrians: Sequence[Pedestrian]) -> None:
     jointed = []
     for pedestrian in pedestrians:
         entry = _registry.get(pedestrian.name)
@@ -264,6 +281,8 @@ def reset_env(env_id: int) -> None:
         del _registry[name]
         _requested.pop(name, None)
         _gaits.pop(name, None)
+    for key in [key for key in _kept if key[0] == env_id]:
+        del _kept[key]
     for key in [key for key in _dressed if key[0] == env_id]:
         del _dressed[key]
         _rigs.pop(key, None)
@@ -278,17 +297,40 @@ def _parse_env_id(name: str) -> int | None:
     return int(m.group(1))
 
 
-def _take_handle(env_id: int) -> int | None:
-    """Return a free mocap handle for env_id, allocating the pool lazily."""
-    store = context.get_scene_store()
+def _free_handles(env_id: int) -> list[int]:
+    """The free mocap handles of env_id, the first call adds the pool to the spec."""
     free = _env_free_handles.setdefault(env_id, [])
-    if not free:
-        if env_id in _env_pool_allocated:
-            return None
+    if env_id not in _env_pool_allocated:
         _env_pool_allocated.add(env_id)
-        handles = store.alloc_mocap(env_id, _POOL_SIZE)
-        free.extend(handles)
-    return free.pop()
+        free.extend(context.get_scene_store().alloc_mocap(env_id, _POOL_SIZE, build=False))
+    return free
+
+
+def _take_handle(env_id: int, uri: str) -> int | None:
+    """Take a free mocap handle of env_id, one that wears uri before one without a skin, bodies kept for another actor last."""
+    free = _free_handles(env_id)
+    if not free:
+        return None
+
+    def fit(handle: int) -> tuple[bool, bool, bool]:
+        worn = _dressed.get((env_id, handle), '')
+        return not uri or worn == uri, (env_id, handle) not in _kept, not uri or not worn
+
+    handle = max(reversed(free), key=fit)
+    free.remove(handle)
+    if _kept.get((env_id, handle), uri) != uri:
+        del _kept[(env_id, handle)]
+    return handle
+
+
+def _keep(env_id: int, uri: str, count: int) -> dict[tuple[int, int], str]:
+    """Keep free bodies for uri until count are, in use or not, and return the new ones, fewer when the pool runs out."""
+    count -= sum(env == env_id and kept == uri for (env, _), kept in _kept.items())
+    free = [(env_id, handle) for handle in _free_handles(env_id) if (env_id, handle) not in _kept]
+    free.sort(key=lambda entry: (_dressed.get(entry, '') != uri, bool(_dressed.get(entry))))
+    new = dict.fromkeys(free[: max(count, 0)], uri)
+    _kept.update(new)
+    return new
 
 
 def _dress(env_id: int, handle: int, rig: Rig | None) -> None:
@@ -328,6 +370,7 @@ def _spawn_pedestrians_cb(
 ) -> SpawnPedestrians.Response:
     store = context.get_scene_store()
     results: list[int] = []
+    pooled = set(_env_pool_allocated)
     for sp in request.pedestrians:
         name: str = sp.pedestrian.name
         env_id = _parse_env_id(name)
@@ -335,13 +378,21 @@ def _spawn_pedestrians_cb(
             results.append(SpawnPedestrians.Response.FAILED_PARSE)
             continue
         store.ensure_env(env_id)
-        handle = _take_handle(env_id)
+        handle = _take_handle(env_id, sp.pedestrian.model_uri)
         if handle is None:
             results.append(SpawnPedestrians.Response.FAILED_CREATE)
             continue
         _registry[name] = (env_id, handle)
         results.append(SpawnPedestrians.Response.SUCCESS)
-    update_pedestrians([sp.pedestrian for sp in request.pedestrians])
+    pedestrians = [sp.pedestrian for sp in request.pedestrians]
+    parked = Counter((_parse_env_id(sp.pedestrian.name), sp.pedestrian.model_uri) for sp in request.parked)
+    kept: dict[tuple[int, int], str] = {}
+    for (env_id, uri), count in parked.items():
+        if env_id is not None and uri:
+            store.ensure_env(env_id)
+            kept |= _keep(env_id, uri, count)
+    _dress_named(pedestrians, kept, _env_pool_allocated - pooled)
+    _pose(pedestrians)
     response.results = results
     return response
 

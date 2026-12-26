@@ -210,6 +210,8 @@ class _EnvScene:
         self.hidden: set[str] = set()
         self.left = _Names()
         self.removed_at: float = -math.inf
+        self.added_at: float = -math.inf
+        self.build_s: float = 0.0
         self.asset_cache = AssetCache()
         self.pending: list[tuple[str, mujoco.MjsBody]] = []
         self.mocap_names: dict[int, str] = {}
@@ -263,6 +265,10 @@ IN_WALL = [1.0]
 _LIBC = ctypes.CDLL('libc.so.6')
 
 _REMOVAL_SETTLE_S = 0.5
+_ADDITION_SETTLE_S = 0.25
+_QUICK_BUILD_S = 0.1
+_LONGEST_QUIET_S = 0.25
+_QUIET_PER_BUILD_S = 0.1
 
 
 def _release_deleted(scene: _EnvScene) -> None:
@@ -284,6 +290,17 @@ def _delete_gone(scene: _EnvScene) -> None:
     scene.left.add_missing(before, _Names.of(scene.spec))
     scene.gone.clear()
     scene.deleted = True
+
+
+def _delete_unregistered(scene: _EnvScene) -> None:
+    """Delete the bodies in the world a failed builder left, the ones without a name of the scene or with one an earlier body holds."""
+    names = set(scene.names)
+    for body in list(scene.spec.worldbody.bodies):
+        if body.name in names:
+            names.remove(body.name)
+            continue
+        scene.spec.delete(body)
+        scene.deleted = True
 
 
 def _hide(model: mujoco.MjModel, names: set[str]) -> None:
@@ -490,6 +507,7 @@ class SceneStore:
         self.rates = rates or LoopRates()
         self._envs: dict[int, _EnvScene] = {}
         self._time_base = 0.0
+        self._built_at = -math.inf
         self._ticks = 0
         self._pool = ThreadPoolExecutor(max_workers=_STEP_WORKERS, thread_name_prefix='mj_step')
 
@@ -543,7 +561,12 @@ class SceneStore:
         _delete_gone(scene)
         _drop_orphans(scene)
         scene.removed_at = -math.inf
-        body = body_builder(scene.spec)
+        scene.added_at = time.monotonic()
+        try:
+            body = body_builder(scene.spec)
+        except Exception:
+            _delete_unregistered(scene)
+            raise
         name = self._assign_name(scene, body)
         scene.names.add(name)
         if velocity is not None or comb:
@@ -596,10 +619,32 @@ class SceneStore:
         scene.dirty = True
         scene.orphans = True
 
+    def quiet_s(self, env_id: int) -> float:
+        """How long robots sent to env_id have to pause before a build for them starts, a tenth of the last build, nothing after a quick one."""
+        build_s = self._require(env_id).build_s
+        return min(_LONGEST_QUIET_S, _QUIET_PER_BUILD_S * build_s) if build_s > _QUICK_BUILD_S else 0.0
+
+    def pending_names(self, env_id: int) -> set[str]:
+        """Names of the bodies added since the last compile."""
+        return {name for name, _ in self._require(env_id).pending}
+
+    def build(self, env_id: int) -> None:
+        """Recompile env_id if its spec changed since its last compile."""
+        if self._require(env_id).dirty:
+            self.recompile(env_id)
+
     def compile_dirty(self, *, idle: bool = False) -> None:
-        """Recompile every env whose spec changed since its last compile, when idle only once its removals have settled or a body was added."""
+        """Recompile every env whose spec changed since its last compile, when idle only once its removals have settled or the additions after them have paused."""
         for env_id, scene in self._envs.items():
-            if not idle or time.monotonic() - scene.removed_at >= _REMOVAL_SETTLE_S:
+            now = time.monotonic()
+            settle_s = _ADDITION_SETTLE_S if scene.build_s > _QUICK_BUILD_S else 0.0
+            if not idle or (now - scene.removed_at >= _REMOVAL_SETTLE_S and now - max(scene.added_at, self._built_at) >= settle_s):
+                self._compile_if_dirty(env_id)
+
+    def compile_movable(self) -> None:
+        """Recompile every changed env in which something has a joint, a step leaves all others as they are."""
+        for env_id, scene in self._envs.items():
+            if scene.dirty and (scene.model is None or scene.model.nv or scene.spec.joints):
                 self._compile_if_dirty(env_id)
 
     def _compile_if_dirty(self, env_id: int) -> None:
@@ -613,6 +658,7 @@ class SceneStore:
     def recompile(self, env_id: int) -> None:
         """Rebuild model and data for env_id, carrying joint state by name. Raises RejectedBodies after dropping additions that do not compile."""
         scene = self._require(env_id)
+        start = time.monotonic()
         old_model = scene.model
         old_data = scene.data
 
@@ -649,6 +695,8 @@ class SceneStore:
         scene.left = _Names()
         del old_model, old_data
         _LIBC.malloc_trim(0)
+        self._built_at = time.monotonic()
+        scene.build_s = self._built_at - start
         if rejected is not None:
             raise RejectedBodies(str(rejected)) from rejected
 
@@ -916,8 +964,8 @@ class SceneStore:
         elif scenes:
             list(self._pool.map(_step_scene, scenes, itertools.repeat(n)))
 
-    def alloc_mocap(self, env_id: int, count: int) -> list[int]:
-        """Pre-create count mocap bodies (capsule geom) parked offscreen, returns their handles."""
+    def alloc_mocap(self, env_id: int, count: int, *, build: bool = True) -> list[int]:
+        """Pre-create count mocap bodies (capsule geom) parked offscreen, returns their handles. Without build they wait for the next compile."""
         scene = self._require(env_id)
         handles: list[int] = []
         for _ in range(count):
@@ -936,11 +984,12 @@ class SceneStore:
             scene.names.add(name)
             handles.append(handle)
         scene.dirty = True
-        self.recompile(env_id)
+        if build:
+            self.recompile(env_id)
         return handles
 
     def edit_mocap(self, env_id: int, handle: int, edit: Callable[[mujoco.MjSpec, mujoco.MjsBody], None]) -> None:
-        """Run edit(spec, body) on a compiled mocap body and mark the env for recompile."""
+        """Run edit(spec, body) on a mocap body and mark the env for recompile."""
         scene = self._require(env_id)
         edit(scene.spec, scene.spec.body(scene.mocap_names[handle]))
         scene.dirty = True

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import re
-from collections.abc import Iterator
 
 import attrs
 import mujoco
@@ -15,7 +13,6 @@ from .controller import Pose, q_rotate
 
 _WALL = re.compile(r'(.*Walls_.*wall_\d+)_')
 _PARKED_Z = -1000.0
-HIDDEN_GROUP = 5
 
 
 @attrs.frozen
@@ -105,12 +102,6 @@ def park_in_scene(scene: mujoco.MjvScene, geoms: np.ndarray) -> None:
             geom.pos[2] = _PARKED_Z
 
 
-@contextlib.contextmanager
-def grouped(model: mujoco.MjModel, geoms: np.ndarray) -> Iterator[None]:
-    """Put geoms in HIDDEN_GROUP while the viewer copies model, their own groups come back after."""
-    groups = model.geom_group[geoms].copy()
-    model.geom_group[geoms] = HIDDEN_GROUP
-    try:
-        yield
-    finally:
-        model.geom_group[geoms] = groups
+def park(shown: mujoco.MjData, geoms: np.ndarray) -> None:
+    """Move geoms out of sight in the data only the viewer draws."""
+    shown.geom_xpos[geoms, 2] = _PARKED_Z

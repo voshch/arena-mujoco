@@ -1,4 +1,5 @@
 import itertools
+import logging
 from pathlib import Path
 
 import mujoco
@@ -54,6 +55,32 @@ def _textured_glb(tmp_path: Path) -> str:
     path = tmp_path / 'plate.glb'
     plate.export(str(path))
     return str(path)
+
+
+def _collada_triangle(path: Path, meter: str) -> str:
+    path.write_text(
+        f'''<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><unit name="unit" meter="{meter}"/><up_axis>Z_UP</up_axis></asset>
+  <library_geometries><geometry id="g"><mesh>
+    <source id="p"><float_array id="pa" count="9">0 0 0 90 0 0 0 25 25</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <triangles count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles>
+  </mesh></geometry></library_geometries>
+  <library_visual_scenes><visual_scene id="s"><node id="n"><instance_geometry url="#g"/></node></visual_scene></library_visual_scenes>
+  <scene><instance_visual_scene url="#s"/></scene>
+</COLLADA>
+'''
+    )
+    return str(path)
+
+
+@pytest.mark.parametrize(('meter', 'extents'), [('0.001', [0.09, 0.025, 0.025]), ('1', [90.0, 25.0, 25.0])])
+def test_a_collada_mesh_is_converted_at_the_size_its_unit_declares(tmp_path: Path, meter: str, extents: list[float]):
+    parts = mesh_parts(_collada_triangle(tmp_path / f'camera_{meter}.dae', meter))
+    points = np.array([[float(x) for x in line.split()[1:4]] for part in parts for line in Path(part.file).read_text().splitlines() if line.startswith('v ')])
+    assert np.ptp(points, axis=0) == pytest.approx(extents)
 
 
 def test_converted_mesh_has_one_part_per_material(tmp_path: Path):
@@ -383,6 +410,38 @@ def test_material_without_images_takes_its_declared_diffuse_color(store: SceneSt
     model, material = _material(store, tmp_path, 'export material Sample(\n    color diffuse_tint = color(0.838f, 0.802f, 0.775f) [[\n')
     assert model.mat_texid[material, mujoco.mjtTextureRole.mjTEXROLE_RGB] == -1
     assert model.mat_rgba[material] == pytest.approx((0.838, 0.802, 0.775, 1.0))
+
+
+def test_a_material_whose_picture_is_missing_is_named_and_still_compiles(store: SceneStore, tmp_path: Path):
+    messages: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger('arena_mujoco.mesh_mat')
+    logger.addHandler(handler)
+    try:
+        model, material = _material(store, tmp_path, 'x = texture_2d("./jersey_diff.jpg");\n')
+    finally:
+        logger.removeHandler(handler)
+    assert model.mat_texid[material, mujoco.mjtTextureRole.mjTEXROLE_RGB] == -1
+    assert model.ntex == 0
+    assert ["'Sample'" in message and 'jersey_diff.jpg' in message for message in messages] == [True]
+
+
+def test_the_annotation_of_a_material_comes_before_its_mdl(store: SceneStore, tmp_path: Path):
+    Image.new('RGB', (8, 8), (90, 60, 30)).save(tmp_path / 'stated.png')
+    Image.new('RGB', (8, 8), (0, 255, 0)).save(tmp_path / 'cork_diff.png')
+    (tmp_path / 'annotation.yaml').write_text('texture: stated.png\ncolor: "#808080"\ntexture_size: [0.5, 0.25]\n')
+    model, material = _material(store, tmp_path, 'diffuse_texture: texture_2d("./cork_diff.png");\n')
+    texture = model.mat_texid[material, mujoco.mjtTextureRole.mjTEXROLE_RGB]
+    assert tuple(model.tex_data[model.tex_adr[texture] : model.tex_adr[texture] + 3]) == (90, 60, 30)
+    assert model.mat_rgba[material] == pytest.approx((128 / 255, 128 / 255, 128 / 255, 1.0))
+    assert model.mat_texrepeat[material] == pytest.approx((4.0, 8.0))
+
+
+def test_a_stated_color_replaces_the_guessed_one(store: SceneStore, tmp_path: Path):
+    (tmp_path / 'annotation.yaml').write_text('color: "#B0ADAA"\n')
+    model, material = _material(store, tmp_path, 'color diffuse_tint = color(0.838f, 0.802f, 0.775f)\n')
+    assert model.mat_rgba[material] == pytest.approx((176 / 255, 173 / 255, 170 / 255, 1.0))
 
 
 def test_box_prim_wears_its_material_and_a_bare_one_stays_plain(store: SceneStore, tmp_path: Path):

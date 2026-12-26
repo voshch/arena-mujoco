@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 _TEXTURE_PX = 512
 _MIN_OPAQUE = 0.25
+_UV_GRID = 12
 _RIG_FILE = 'rig.npz'
 _SOLE_BAND = 0.01  # m above a foot's lowest bind vertex that still counts as sole
 
@@ -282,6 +283,17 @@ def _diffuse(material: collada.material.Material, mesh_dir: Path) -> tuple[tuple
     return (red, green, blue, alpha), None
 
 
+def _drawn(image: Image.Image, uv: np.ndarray) -> np.ndarray:
+    """Whether any of the image under each triangle (n, 3, 2) is opaque, sampled on a grid across it."""
+    if 'A' not in image.getbands():
+        return np.ones(len(uv), dtype=bool)
+    opaque = np.asarray(image.getchannel('A')) > 127
+    height, width = opaque.shape
+    weights = np.array([(a, b, _UV_GRID - a - b) for a in range(_UV_GRID + 1) for b in range(_UV_GRID + 1 - a)]) / _UV_GRID
+    points = np.einsum('sk,tkc->tsc', weights, uv) % 1.0
+    return np.logical_or.reduce(opaque[((1.0 - points[..., 1]) * height).astype(int) % height, (points[..., 0] * width).astype(int)], axis=1)
+
+
 def _write_rig(out_dir: Path, stem: str, actor: Actor) -> None:
     """Write the parts of the actor's skins, a walking aid is one of its own, bone influences and clip poses as rig.npz into out_dir, textures beside it."""
     import collada
@@ -345,7 +357,13 @@ def _write_rig(out_dir: Path, stem: str, actor: Actor) -> None:
                 continue
             textured = image is not None and len(triangles.texcoord_indexset) > 0
             uv_index = triangles.texcoord_indexset[0] if textured else np.zeros_like(triangles.vertex_index)
-            corners = np.stack([triangles.vertex_index.ravel(), uv_index.ravel()], axis=1)
+            corners = np.stack([triangles.vertex_index, uv_index], axis=2)
+            if textured:
+                assert image is not None
+                corners = corners[_drawn(image, triangles.texcoordset[0][uv_index])]
+                if len(corners) == 0:
+                    continue
+            corners = corners.reshape(-1, 2)
             unique, inverse = np.unique(corners, axis=0, return_inverse=True)
             source = unique[:, 0]
             spans = counts[source]
@@ -514,7 +532,7 @@ def _read_rig(out_dir: Path, z_offset: float, body_rig: BodyRig | None) -> Rig:
         )
 
 
-_RIG_VARIANT = f'bones at joints, neutral stance from the clip:{_TEXTURE_PX}'
+_RIG_VARIANT = f'bones at joints, neutral stance from the clip, clear triangles left out:{_TEXTURE_PX}'
 _rigs: dict[str, Rig] = {}
 
 

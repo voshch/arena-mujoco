@@ -4,6 +4,7 @@ import rclpy.node
 from arena_mujoco_msgs.srv import DeletePrims, ResetWorld
 from arena_people_msgs.msg import PedestrianFrame
 
+from arena_mujoco.gather import Gather, set_gather
 from arena_mujoco.lights import lighting
 from arena_mujoco.scene import SceneStore
 from arena_mujoco.services import services
@@ -20,6 +21,8 @@ class SceneNode(rclpy.node.Node):
         super().__init__(node_name='mujoco')
 
         self._scene_store = scene_store
+        self._gather = Gather(self, scene_store)
+        set_gather(self._gather)
 
         self.__reset_world_srv = self.create_service(
             ResetWorld,
@@ -40,6 +43,7 @@ class SceneNode(rclpy.node.Node):
         self._peds_sub = self.create_subscription(PedestrianFrame, '/mujoco/arena_peds', self._cb_peds, 10)
 
     def _cb_peds(self, msg: PedestrianFrame) -> None:
+        self._gather.finish()
         update_pedestrians(frame_pedestrians(msg))
 
     def _cb_reset_world(
@@ -47,6 +51,7 @@ class SceneNode(rclpy.node.Node):
         request: ResetWorld.Request,
         response: ResetWorld.Response,
     ) -> ResetWorld.Response:
+        self._gather.finish()
         env_id = int(request.env_id)
         self._scene_store.ensure_env(env_id)
         self._clear_env(env_id)
@@ -65,6 +70,7 @@ class SceneNode(rclpy.node.Node):
         request: DeletePrims.Request,
         response: DeletePrims.Response,
     ) -> DeletePrims.Response:
+        self._gather.finish()
         env_id = int(request.env_id)
         self._scene_store.ensure_env(env_id)
         ret: list[bool] = []

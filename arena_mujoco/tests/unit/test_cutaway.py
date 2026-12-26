@@ -12,7 +12,7 @@ from arena_mujoco.scene import SceneStore
 from arena_mujoco.services.SpawnPrims import _add_prim
 from arena_mujoco.viewport.camera import Lens, extent_of, render
 from arena_mujoco.viewport.controller import Pose, look_at
-from arena_mujoco.viewport.cutaway import HIDDEN_GROUP, Cutaway, grouped
+from arena_mujoco.viewport.cutaway import Cutaway, park
 
 _EYE = (-8.0, 0.0, 6.0)
 _POSE = Pose(_EYE, look_at(_EYE, (2.0, 0.0, 0.0)))
@@ -105,13 +105,15 @@ def test_the_lidar_and_the_next_camera_keep_the_wall_a_capture_hides(room):
     assert before == after == pytest.approx(1.9)
 
 
-def test_hidden_walls_change_group_only_while_the_viewer_copies_the_model(room):
-    model = room.get_model(0)
+def test_parked_walls_leave_the_viewer_and_stay_in_the_sim(room):
+    model, data = room.get_model(0), room.get_data(0)
     hidden = _hidden(room, 1)
-    before = model.geom_group.copy()
-    with grouped(model, hidden):
-        assert set(np.flatnonzero(model.geom_group == HIDDEN_GROUP)) == set(hidden)
-    assert np.array_equal(model.geom_group, before)
+    before = data.geom_xpos.copy()
+    shown = mujoco.MjData(model)
+    mujoco.mj_copyData(shown, model, data)
+    park(shown, hidden)
+    assert set(np.flatnonzero(shown.geom_xpos[:, 2] < -100.0)) == set(hidden)
+    assert np.array_equal(data.geom_xpos, before)
 
 
 def test_a_perspective_extent_is_the_tangent_of_the_half_angle():

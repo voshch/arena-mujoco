@@ -1,6 +1,9 @@
+import ctypes
 import gc
+import time
 import io
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import mujoco
@@ -258,14 +261,24 @@ def test_comb_and_moving_boxes_pass_through_each_other_but_plain_boxes_keep_defa
     assert contacts('crate') == (1, 1)
 
 
-def _trimmed_rss_mb() -> float:
+class _Mallinfo2(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_size_t) for name in ('arena', 'ordblks', 'smblks', 'hblks', 'hblkhd', 'usmblks', 'fsmblks', 'uordblks', 'fordblks', 'keepcost')]
+
+
+_LIBC.mallinfo2.restype = _Mallinfo2
+_LIBC.malloc.restype = ctypes.c_void_p
+
+
+def _allocated_mb() -> float:
+    """What malloc has handed out and not got back, whatever of it is resident."""
     gc.collect()
-    _LIBC.malloc_trim(0)
-    return _rss_mb()
+    info = _LIBC.mallinfo2()
+    return (info.uordblks + info.hblkhd) / 2**20
 
 
-def _rss_mb() -> float:
-    return next(int(line.split()[1]) for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('VmRSS')) / 1024
+def _held_mb() -> float:
+    """The process's own pages, in memory or swapped out."""
+    return sum(int(line.split()[1]) for line in Path('/proc/self/status').read_text().splitlines() if line.startswith(('RssAnon', 'VmSwap'))) / 1024
 
 
 def test_redressing_a_pooled_body_frees_the_skins_it_wore(store: SceneStore):
@@ -288,11 +301,11 @@ def test_redressing_a_pooled_body_frees_the_skins_it_wore(store: SceneStore):
         store.recompile(0)
 
     dress()
-    before = _trimmed_rss_mb()
+    before = _allocated_mb()
     for _ in range(12):
         dress()
     assert len(store.get_spec(0).skins) == 1
-    assert _trimmed_rss_mb() - before < 8.0  # each skin holds ~2.4 MB: kept after delete, 12 rounds grow ~30 MB
+    assert _allocated_mb() - before < 8.0  # each skin holds ~2.4 MB: kept after delete, 12 rounds grow ~30 MB
 
 
 def test_discarding_a_spawn_frees_what_it_added(store: SceneStore):
@@ -313,12 +326,12 @@ def test_discarding_a_spawn_frees_what_it_added(store: SceneStore):
         store.discard_pending(0)
 
     spawn()
-    before = _trimmed_rss_mb()
+    before = _allocated_mb()
     for _ in range(12):
         spawn()
     assert not store.find(0, 'hulled')
     assert not store.get_spec(0).meshes
-    assert _trimmed_rss_mb() - before < 8.0
+    assert _allocated_mb() - before < 8.0
 
 
 def test_loop_rates_default_to_one_render_per_tick():
@@ -624,19 +637,98 @@ def test_an_addition_ends_the_wait_for_more_removals(store: SceneStore):
     assert [model.body(index).name for index in range(model.nbody)] == ['world', 'new']
 
 
-def test_a_compile_hands_the_memory_it_freed_back(store: SceneStore):
-    cache = store.asset_cache(0)
-    side = np.linspace(0.0, 1.0, 200)
-    grid = np.stack([*(axis.ravel() for axis in np.meshgrid(side, side)), np.zeros(side.size**2)], axis=1)
-
-    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
-        body = spec.worldbody.add_body(name='shelf')
-        for index in range(60):
-            bumps = grid + np.random.default_rng(index).random(grid.shape) * 0.1
-            body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=cache.add_mesh(('part', index), MeshAsset((1.0, 1.0, 1.0), vertices=bumps.ravel())))
-        return body
-
-    store.add_body(0, build)
+def test_a_compile_hands_freed_memory_back(store: SceneStore):
+    blocks = [ctypes.c_void_p(_LIBC.malloc(65536)) for _ in range(1600)]
+    for block in blocks:
+        ctypes.memset(block, 1, 65536)
+    for block in blocks[:-1]:
+        _LIBC.free(block)
+    held = _held_mb()
+    store.add_body(0, _box('crate', (0.0, 0.0, 1.0)))
     store.recompile(0)
-    held = _rss_mb()
-    assert held - _trimmed_rss_mb() < 10.0
+    assert held - _held_mb() > 80.0
+    _LIBC.free(blocks[-1])
+
+
+def _half_body(spec: mujoco.MjSpec) -> None:
+    spec.worldbody.add_body(name='env_0/half').add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname='nowhere')
+
+
+def _refused_name(spec: mujoco.MjSpec) -> None:
+    spec.worldbody.add_body(name='crate')
+
+
+def _attached_with_a_taken_name(spec: mujoco.MjSpec) -> None:
+    other = mujoco.MjSpec()
+    other.worldbody.add_body(name='crate')
+    spec.worldbody.add_frame().attach_body(other.body('crate'), '', '')
+
+
+@pytest.mark.parametrize('leave', [_half_body, _refused_name, _attached_with_a_taken_name])
+def test_a_builder_that_fails_leaves_no_body_behind(store: SceneStore, leave: Callable[[mujoco.MjSpec], None]):
+    def fail(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        leave(spec)
+        raise ValueError('half')
+
+    store.add_body(0, _box('crate', (0.0, 0.0, 1.0)))
+    store.alloc_mocap(0, 1)
+    with pytest.raises(ValueError):
+        store.add_body(0, fail)
+    store.recompile(0)
+    assert [body.name for body in store.get_spec(0).worldbody.bodies] == ['crate', store._envs[0].mocap_names[0]]
+    assert store.get_model(0).body('crate').pos[2] == 1.0
+
+
+def test_boxes_added_one_by_one_while_idle_share_a_build_once_they_pause(store: SceneStore, monkeypatch: pytest.MonkeyPatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr('time.monotonic', lambda: clock[0])
+    store._envs[0].build_s = 0.6
+    model = store.get_model(0)
+    for index in range(5):
+        store.add_body(0, _box(f'leaf_{index}', (float(index), 0.0, 1.0)))
+        clock[0] += 0.2
+        store.compile_dirty(idle=True)
+        assert store.get_model(0) is model
+    clock[0] += 0.3
+    store.compile_dirty(idle=True)
+    assert store.get_model(0).nbody == model.nbody + 5
+    store.add_body(0, _box('late', (9.0, 0.0, 1.0)))
+    assert store.place_body(0, 'late', (9.0, 1.0, 1.0), (1.0, 0.0, 0.0, 0.0))
+
+
+def test_the_time_another_env_builds_is_no_pause_between_boxes(store: SceneStore, monkeypatch: pytest.MonkeyPatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr('time.monotonic', lambda: clock[0])
+    store.ensure_env(1)
+    store._envs[0].build_s = 2.0
+    model = store.get_model(0)
+    store.add_body(0, _box('leaf_0', (0.0, 0.0, 1.0)))
+    clock[0] += 3.0
+    store.recompile(1)
+    store.compile_dirty(idle=True)
+    assert store.get_model(0) is model
+    clock[0] += 0.3
+    store.compile_dirty(idle=True)
+    assert store.get_model(0) is not model
+
+
+@pytest.mark.parametrize(('built', 'added', 'waits'), [(False, False, True), (True, False, False), (False, True, False)])
+def test_only_an_env_without_a_joint_steps_before_its_additions_are_built(store: SceneStore, built: bool, added: bool, waits: bool):
+    store.add_body(0, _box('floor', (0.0, 0.0, 0.0), free=built))
+    store.recompile(0)
+    model = store.get_model(0)
+    store.add_body(0, _box('leaf', (3.0, 0.0, 1.0), free=added))
+    store.compile_movable()
+    assert (store.get_model(0) is model) is waits
+    store.step(5)
+    assert store.get_data(0).time == pytest.approx(store.time)
+    store.compile_dirty()
+    assert store.find(0, 'leaf')
+    assert store.get_model(0).body('leaf').pos[0] == 3.0
+
+
+def test_an_env_without_a_model_is_built_before_a_step(store: SceneStore):
+    scene = store._envs[0]
+    scene.model, scene.data, scene.dirty = None, None, True
+    store.compile_movable()
+    assert store.get_model(0) is not None

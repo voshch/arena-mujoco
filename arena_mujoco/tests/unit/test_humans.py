@@ -11,15 +11,16 @@ import numpy as np
 import pytest
 from arena_people_msgs.msg import Pedestrian, SpawnPedestrian
 from arena_people_msgs.srv import SpawnPedestrians
+from arena_simulation_setup.testing import make_rig
+from PIL import Image
+
 from arena_assets.rig import Rig as BodyRig
 from arena_assets.rig import write_rig
-from arena_simulation_setup.testing import make_rig
-
 from arena_mujoco import context
 from arena_mujoco.humans import Rig, SkinPart, Wire, _quaternions, _sole_pairs, _soles, actor_rig, clip_frames, joint_poses, quaternion_matrix, read_actor
 from arena_mujoco.scene import SceneStore
 from arena_mujoco.sensors.laser import cast_rays
-from arena_mujoco.services.SpawnPedestrians import reset_env, spawn_pedestrians_service, update_pedestrians
+from arena_mujoco.services.SpawnPedestrians import release_pedestrians, reset_env, spawn_pedestrians_service, update_pedestrians
 
 _IDENTITY = '1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1'
 _KNEE_REST = '1 0 0 0 0 1 0 0 0 0 1 1 0 0 0 1'
@@ -177,6 +178,23 @@ def _knee_wire(angle: float) -> Wire:
 def _rigged(actor_sdf: str, rig: BodyRig) -> Rig:
     write_rig(Path(actor_sdf).with_suffix('.rig'), rig)
     return actor_rig(actor_sdf)
+
+
+def test_triangles_on_a_clear_part_of_the_picture_are_left_out(actor_sdf: str):
+    folder = Path(actor_sdf).parent / 'meshes'
+    picture = Image.new('RGBA', (64, 64), (90, 60, 40, 255))
+    picture.paste((182, 195, 255, 0), (32, 0, 64, 32))
+    picture.save(folder / 'eye.png')
+    surface = '<newparam sid="s"><surface type="2D"><init_from>eye</init_from></surface></newparam><newparam sid="p"><sampler2D><source>s</source></sampler2D></newparam>'
+    uv = '<source id="g-uv"><float_array id="g-uv-a" count="12">0.1 0.1 0.4 0.1 0.1 0.4 0.6 0.6 0.9 0.6 0.6 0.9</float_array><technique_common><accessor source="#g-uv-a" count="6" stride="2"><param name="S" type="float"/><param name="T" type="float"/></accessor></technique_common></source>'
+    skin = _SKIN.replace('<library_effects>', '<library_images><image id="eye"><init_from>eye.png</init_from></image></library_images><library_effects>')
+    skin = skin.replace('<technique sid="common">', f'{surface}<technique sid="common">').replace('<color>0.2 0.4 0.6 1</color>', '<texture texture="p" texcoord="UV"/>')
+    skin = skin.replace('<vertices id="g-v">', f'{uv}<vertices id="g-v">').replace('offset="0"/><p>0 1 3 1 2 3</p>', 'offset="0"/><input semantic="TEXCOORD" source="#g-uv" offset="1" set="0"/><p>0 0 1 1 3 2 1 3 2 4 3 5</p>')
+    skin = skin.replace('</triangles>', '</triangles><triangles material="mat" count="1"><input semantic="VERTEX" source="#g-v" offset="0"/><input semantic="TEXCOORD" source="#g-uv" offset="1" set="0"/><p>1 3 2 4 3 5</p></triangles>')
+    (folder / 'person.dae').write_text(skin)
+    (part,) = actor_rig(actor_sdf).parts
+    assert part.texture is not None
+    assert {tuple(vertex) for vertex in part.vertices[part.faces.ravel()].round(4).tolist()} == {(0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.1, 0.0, 1.0)}
 
 
 def test_wire_joint_rotations_turn_leg_bones_from_their_bind_rest(actor_sdf: str):
@@ -510,6 +528,90 @@ def test_spawned_pedestrian_wears_its_skin_for_cameras_and_keeps_the_capsule_for
     site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, 'probe')
     ranges = cast_rays(model, data, site, np.array([[1.0, 0.0, 0.0]]), np.array([], dtype=int), 0.01, 10.0)
     assert ranges[0] == pytest.approx(3.0 - 0.25, abs=1e-3)
+
+
+def test_people_spawned_together_with_their_actors_share_one_build_with_the_pool(store: SceneStore, actor_sdf: str, monkeypatch: pytest.MonkeyPatch):
+    builds: list[int] = []
+    recompile = store.recompile
+    monkeypatch.setattr(store, 'recompile', lambda env_id: (builds.append(env_id), recompile(env_id))[1])
+    store.ensure_env(7)
+    builds.clear()
+    people = [_pedestrian(f'env_7/peds/{name}', uri, x) for name, uri, x in (('doctor', actor_sdf, 3.0), ('nurse', actor_sdf, 5.0), ('plain', '', 7.0))]
+    response = spawn_pedestrians_service.kwargs['callback'](SpawnPedestrians.Request(pedestrians=[SpawnPedestrian(pedestrian=person) for person in people]), SpawnPedestrians.Response())
+    assert list(response.results) == [SpawnPedestrians.Response.SUCCESS] * 3
+    update_pedestrians(people)
+    assert builds == [7]
+    assert store.get_model(7).nskin == 2
+    assert _skin_vertices(store, 7) == _shifted(_KNEE_UP, 3.0, -0.04) | _shifted(_KNEE_UP, 5.0, -0.04)
+
+
+@pytest.fixture
+def builds(store: SceneStore, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    builds: list[int] = []
+    recompile = store.recompile
+    store.ensure_env(7)
+    monkeypatch.setattr(store, 'recompile', lambda env_id: (builds.append(env_id), recompile(env_id))[1])
+    return builds
+
+
+def _request(people: dict[str, str], parked: tuple[str, ...] = ()) -> list[int]:
+    """Spawn people by their actors beside bodies kept for later, the results."""
+    request = SpawnPedestrians.Request(
+        pedestrians=[SpawnPedestrian(pedestrian=_pedestrian(f'env_7/peds/{name}', uri, 3.0)) for name, uri in people.items()],
+        parked=[SpawnPedestrian(pedestrian=_pedestrian('env_7/peds/expected', uri, 0.0)) for uri in parked],
+    )
+    return list(spawn_pedestrians_service.kwargs['callback'](request, SpawnPedestrians.Response()).results)
+
+
+def _other_actor(actor_sdf: str) -> str:
+    other = Path(actor_sdf).with_name('other.sdf')
+    other.write_text(Path(actor_sdf).read_text())
+    return str(other)
+
+
+def test_people_who_come_later_find_a_dressed_body_until_more_come_than_were_expected(store: SceneStore, actor_sdf: str, builds: list[int]):
+    assert _request({'doctor': actor_sdf}, (actor_sdf, actor_sdf)) == [SpawnPedestrians.Response.SUCCESS]
+    assert builds == [7]
+    assert store.get_model(7).nskin == 3
+    assert _skin_vertices(store, 7) >= _shifted(_KNEE_UP, 3.0, -0.04)
+    assert _request({'flow_1': actor_sdf}) == _request({'flow_2': actor_sdf}) == [SpawnPedestrians.Response.SUCCESS]
+    assert builds == [7]
+    assert _request({'flow_3': actor_sdf}) == [SpawnPedestrians.Response.SUCCESS]
+    assert builds == [7, 7]
+
+
+def test_a_person_in_another_actor_leaves_the_kept_bodies_alone(store: SceneStore, actor_sdf: str, builds: list[int]):
+    _request({}, (actor_sdf,))
+    _request({'visitor': _other_actor(actor_sdf)})
+    assert builds == [7, 7]
+    _request({'flow_1': actor_sdf})
+    assert builds == [7, 7]
+
+
+def test_the_next_episode_finds_the_kept_bodies_again(store: SceneStore, actor_sdf: str, builds: list[int]):
+    _request({'doctor': actor_sdf}, (actor_sdf, actor_sdf))
+    _request({'flow_1': actor_sdf})
+    release_pedestrians('env_7/peds/doctor')
+    _request({'doctor': actor_sdf}, (actor_sdf, actor_sdf))
+    release_pedestrians('env_7/peds/flow_1')
+    _request({'flow_2': actor_sdf})
+    _request({'flow_3': actor_sdf})
+    assert builds == [7]
+
+
+def test_no_more_bodies_are_kept_than_the_pool_holds(store: SceneStore, actor_sdf: str, builds: list[int]):
+    assert _request({'doctor': actor_sdf}, (actor_sdf,) * 80) == [SpawnPedestrians.Response.SUCCESS]
+    assert store.get_model(7).nskin == 64
+    assert _request({'visitor': _other_actor(actor_sdf)}) == [SpawnPedestrians.Response.SUCCESS]
+    assert builds == [7, 7]
+
+
+def test_people_spawned_without_an_actor_still_get_the_pool_built(store: SceneStore):
+    assert _spawn('env_7/peds/plain', '', 6.0) == SpawnPedestrians.Response.SUCCESS
+    model, data = store.get_model(7), store.get_data(7)
+    mujoco.mj_forward(model, data)
+    assert model.nskin == 0
+    assert (np.abs(data.xpos[:, 0] - 6.0) < 1e-6).any()
 
 
 def test_walking_pedestrian_plays_the_walk_clip_by_distance_and_stands_in_idle(store: SceneStore, actor_sdf: str):

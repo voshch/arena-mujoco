@@ -19,10 +19,11 @@ from typing import TYPE_CHECKING
 
 import mujoco
 import numpy as np
-from arena_simulation_setup.utils.material import MdlUtil
+from arena_simulation_setup.utils.material import Look
 from PIL import Image
 
 from arena_assets import hulls
+from arena_assets.utils.mesh_io import collada_meter, load_in_meters
 from arena_mujoco.lights import glow_material
 from arena_mujoco.scene import AssetCache, MeshAsset
 
@@ -33,8 +34,6 @@ if TYPE_CHECKING:
     import trimesh.visual
     from arena_mujoco_msgs.msg import Material as MaterialMsg
 
-
-TILE_M = 1.0
 
 _NATIVE_MESH_EXTS = ('.obj', '.stl', '.msh')
 _MAX_MESH_FACES = 200_000
@@ -152,9 +151,15 @@ def clean() -> None:
                 shutil.rmtree(path) if path.is_dir() else path.unlink()
 
 
+def _parts_variant(sources: Sequence[Path], texture_px: int) -> str:
+    """Cache variant of converted parts: the texture size, and the collada unit of a source not in meters."""
+    units = [str(meter) for source in sources if (meter := collada_meter(source)) != 1.0]
+    return '|'.join([str(texture_px), *units])
+
+
 def cached_parts(sources: Sequence[Path], build: Callable[[], list[PartGroup]], texture_px: int = _MAX_TEXTURE_PX) -> tuple[MeshPart, ...]:
     """Parts of build() written once per content of sources under the mesh cache, read back from disk afterwards."""
-    out_dir = cache_entry(sources, str(texture_px), 'parts.json', lambda stage, stem: _write_parts(stage, stem, build(), texture_px))
+    out_dir = cache_entry(sources, _parts_variant(sources, texture_px), 'parts.json', lambda stage, stem: _write_parts(stage, stem, build(), texture_px))
     return tuple(
         MeshPart(
             file=str(out_dir / entry['file']),
@@ -188,7 +193,7 @@ def _write_parts(out_dir: Path, stem: str, groups: list[PartGroup], texture_px: 
 
 def needs_conversion(path: Path) -> bool:
     """True when `mesh_parts` still has to convert path."""
-    return not _loads_natively(str(path)) and not is_cached([path], str(_MAX_TEXTURE_PX), 'parts.json')
+    return not _loads_natively(str(path)) and not is_cached([path], _parts_variant([path], _MAX_TEXTURE_PX), 'parts.json')
 
 
 def _converted_parts(source: Path) -> tuple[MeshPart, ...]:
@@ -216,7 +221,7 @@ def _trimesh_groups(source: Path) -> list[PartGroup]:
     import trimesh
     import trimesh.visual
 
-    loaded = trimesh.load(str(source))
+    loaded = load_in_meters(source)
     meshes = loaded.dump(concatenate=False) if isinstance(loaded, trimesh.Scene) else [loaded]
     meshes = [mesh for mesh in meshes if isinstance(mesh, trimesh.Trimesh) and len(mesh.faces)]
     oversized = sum(len(mesh.faces) for mesh in meshes) > _MAX_MESH_FACES
@@ -303,7 +308,7 @@ def collision_pieces(path: str) -> tuple[np.ndarray, ...]:
 def part_material(spec: mujoco.MjSpec, cache: AssetCache, part: MeshPart) -> str | None:
     """Material for a mesh part: its texture, else its flat color, None when the file declares neither."""
     if part.texture is not None:
-        return ensure_texture_material(spec, cache, part.texture, tiled=False)
+        return ensure_texture_material(spec, cache, part.texture, tile=None)
     if part.rgba is not None:
         return ensure_rgba_material(spec, cache, part.rgba)
     return None
@@ -346,23 +351,26 @@ def ensure_texture_material(
     cache: AssetCache,
     image_path: str,
     *,
-    tiled: bool,
+    tile: tuple[float, float] | None,
+    color: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> str:
-    """Register a 2d file texture and a bound material, returning the material name."""
-    cache_key = ('tex_mat', image_path, tiled)
+    """Register a 2d file texture and a bound material, repeated every `tile` meters and multiplied by `color`, returning the material name."""
+    cache_key = ('tex_mat', image_path, tile, color)
     known = cache.get(cache_key)
     if known is not None:
         return known
 
+    file = _texture_file(image_path)
     tex = spec.add_texture(name=f'tex_{next(_tex_counter)}', type=mujoco.mjtTexture.mjTEXTURE_2D)
-    tex.file = _texture_file(image_path)
+    tex.file = file
     cache.add(None, tex)
 
     mat = spec.add_material(name=f'mat_{next(_mat_counter)}')
     mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = tex.name
-    if tiled:
+    mat.rgba = [*color, 1.0]
+    if tile is not None:
         mat.texuniform = True
-        mat.texrepeat = (2.0 / TILE_M, 2.0 / TILE_M)
+        mat.texrepeat = (2.0 / tile[0], 2.0 / tile[1])
     return cache.add(cache_key, mat)
 
 
@@ -377,21 +385,18 @@ def ensure_rgba_material(spec: mujoco.MjSpec, cache: AssetCache, rgba: tuple[flo
     return cache.add(cache_key, mat)
 
 
-def _mdl_albedo(mdl_path: Path) -> Path | tuple[float, float, float, float] | None:
-    """Diffuse image of an .mdl material, else the diffuse color it declares, None when it names neither."""
-    texture = MdlUtil(mdl_path).texture('diffuse_texture')
-    if texture is not None:
-        return texture
+def _guessed_look(mdl_path: Path) -> Look | None:
+    """The picture or color the names in an .mdl suggest, for a material whose annotation states no look."""
     source = mdl_path.read_text()
     for relative in _MDL_TEXTURE.findall(source):
         stem = Path(relative).stem.lower()
         if stem.endswith(_DIFFUSE_SUFFIXES) and 'multi' not in stem:
-            return mdl_path.parent / relative
+            return Look(texture=mdl_path.parent / relative)
     color = _MDL_DIFFUSE_COLOR.search(source)
     if color is None:
         return None
     red, green, blue = (float(channel.strip().rstrip('f')) for channel in color.group(1).split(','))
-    return (red, green, blue, 1.0)
+    return Look(color=(red, green, blue))
 
 
 def ensure_material(spec: mujoco.MjSpec, cache: AssetCache, mat_msg: MaterialMsg) -> str:
@@ -403,11 +408,11 @@ def ensure_material(spec: mujoco.MjSpec, cache: AssetCache, mat_msg: MaterialMsg
         return known
 
     try:
-        albedo = _mdl_albedo(Path(mat_msg.path)) if mat_msg.path else None
-        if isinstance(albedo, Path):
-            return ensure_texture_material(spec, cache, str(albedo), tiled=True)
-        if albedo is not None:
-            return ensure_rgba_material(spec, cache, albedo)
+        look = (Look.of(Path(mat_msg.path)) or _guessed_look(Path(mat_msg.path))) if mat_msg.path else None
+        if look is not None and look.texture is not None:
+            return ensure_texture_material(spec, cache, str(look.texture), tile=look.texture_size, color=look.color or (1.0, 1.0, 1.0))
+        if look is not None and look.color is not None:
+            return ensure_rgba_material(spec, cache, (*look.color, 1.0))
         _logger.warning(f'material {mat_msg.name!r} ({mat_msg.path or "no file"}) declares no diffuse texture or color, drawn in a name-derived color')
     except (OSError, ValueError) as exc:
         _logger.warning(f'material {mat_msg.name!r} ({mat_msg.path}) drawn in a name-derived color: {exc}')
@@ -586,7 +591,7 @@ def add_glow_geoms(
         material = spec.add_material(name=f'{prefix}/{index}')
         material.rgba = list(part.rgba if part.rgba is not None else (1.0, 1.0, 1.0, 1.0))
         if part.texture is not None:
-            material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = spec.material(ensure_texture_material(spec, cache, part.texture, tiled=False)).textures[mujoco.mjtTextureRole.mjTEXROLE_RGB]
+            material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = spec.material(ensure_texture_material(spec, cache, part.texture, tile=None)).textures[mujoco.mjtTextureRole.mjTEXROLE_RGB]
         geom = body.add_geom()
         geom.type = mujoco.mjtGeom.mjGEOM_MESH
         geom.meshname = _mesh_asset(cache, part.file, scale)
@@ -681,7 +686,6 @@ def add_visual_geoms(
 __all__ = [
     'COLLISION_GROUP',
     'GLOW_VISUAL_PREFIX',
-    'TILE_M',
     'MeshPart',
     'PartGroup',
     'add_box_body',
