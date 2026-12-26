@@ -127,6 +127,7 @@ class MujocoController(SceneNode):
         response: std_srvs.srv.Trigger.Response,
     ) -> std_srvs.srv.Trigger.Response:
         self._paused = True
+        self._gather.open = True
         self._publish_clock()
         response.success = True
         return response
@@ -136,6 +137,8 @@ class MujocoController(SceneNode):
         request: std_srvs.srv.Trigger.Request,
         response: std_srvs.srv.Trigger.Response,
     ) -> std_srvs.srv.Trigger.Response:
+        self._gather.finish()
+        self._gather.open = False
         self._paused = False
         response.success = True
         return response
@@ -145,6 +148,7 @@ class MujocoController(SceneNode):
         request: SetLoopRates.Request,
         response: SetLoopRates.Response,
     ) -> SetLoopRates.Response:
+        self._gather.finish()
         rates = LoopRates(request.physics, request.ros, request.render)
         try:
             self._scene_store.set_rates(rates)
@@ -169,12 +173,14 @@ class MujocoController(SceneNode):
         return response
 
     def _step_n(self, n: int) -> float:
+        self._gather.finish()
         self._scene_store.compile_dirty()
         self._advance(n)
         return self._scene_store.time
 
     def _tick(self) -> None:
-        self._scene_store.compile_dirty(idle=self._paused)
+        if not self._gather.waiting:
+            self._scene_store.compile_dirty(idle=self._paused)
         if self._paused:
             hooks.run_pumps()
         else:

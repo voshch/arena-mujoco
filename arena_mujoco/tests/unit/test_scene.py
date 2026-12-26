@@ -1,5 +1,6 @@
 import ctypes
 import gc
+import time
 import io
 import logging
 from collections.abc import Callable
@@ -676,3 +677,36 @@ def test_a_builder_that_fails_leaves_no_body_behind(store: SceneStore, leave: Ca
     store.recompile(0)
     assert [body.name for body in store.get_spec(0).worldbody.bodies] == ['crate', store._envs[0].mocap_names[0]]
     assert store.get_model(0).body('crate').pos[2] == 1.0
+
+
+def test_boxes_added_one_by_one_while_idle_share_a_build_once_they_pause(store: SceneStore, monkeypatch: pytest.MonkeyPatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr('time.monotonic', lambda: clock[0])
+    store._envs[0].build_s = 0.6
+    model = store.get_model(0)
+    for index in range(5):
+        store.add_body(0, _box(f'leaf_{index}', (float(index), 0.0, 1.0)))
+        clock[0] += 0.2
+        store.compile_dirty(idle=True)
+        assert store.get_model(0) is model
+    clock[0] += 0.3
+    store.compile_dirty(idle=True)
+    assert store.get_model(0).nbody == model.nbody + 5
+    store.add_body(0, _box('late', (9.0, 0.0, 1.0)))
+    assert store.place_body(0, 'late', (9.0, 1.0, 1.0), (1.0, 0.0, 0.0, 0.0))
+
+
+def test_the_time_another_env_builds_is_no_pause_between_boxes(store: SceneStore, monkeypatch: pytest.MonkeyPatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr('time.monotonic', lambda: clock[0])
+    store.ensure_env(1)
+    store._envs[0].build_s = 2.0
+    model = store.get_model(0)
+    store.add_body(0, _box('leaf_0', (0.0, 0.0, 1.0)))
+    clock[0] += 3.0
+    store.recompile(1)
+    store.compile_dirty(idle=True)
+    assert store.get_model(0) is model
+    clock[0] += 0.3
+    store.compile_dirty(idle=True)
+    assert store.get_model(0) is not model
