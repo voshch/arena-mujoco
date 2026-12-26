@@ -283,16 +283,22 @@ def _diffuse(material: collada.material.Material, mesh_dir: Path) -> tuple[tuple
 
 
 def _write_rig(out_dir: Path, stem: str, actor: Actor) -> None:
-    """Write the actor's skin parts, bone influences and clip poses as rig.npz into out_dir, textures beside it."""
+    """Write the parts of the actor's skins, a walking aid is one of its own, bone influences and clip poses as rig.npz into out_dir, textures beside it."""
     import collada
     import collada.common
     import collada.triangleset
 
     dae = collada.Collada(str(actor.skin), ignore=[collada.common.DaeUnsupportedError, collada.common.DaeBrokenRefError])
-    (skin,) = dae.controllers
+    skins = list(dae.controllers)
+    if not skins:
+        raise ValueError(f'{actor.skin} holds no skin')
     skeleton = _skeleton(dae)
-    bones = [str(name) for name in skin.weight_joints.data[:, 0]]
-    inverse_binds = np.stack([np.asarray(skin.joint_matrices[name], dtype=np.float64) for name in bones])
+    binds: dict[str, np.ndarray] = {}
+    for skin in skins:
+        for name in skin.weight_joints.data[:, 0]:
+            binds.setdefault(str(name), np.asarray(skin.joint_matrices[name], dtype=np.float64))
+    bones = list(binds)
+    inverse_binds = np.stack(list(binds.values()))
 
     parents = [node.parent for node in skeleton]
     bone_nodes = np.array([next(index for index, node in enumerate(skeleton) if node.joint == bone) for bone in bones])
@@ -321,47 +327,47 @@ def _write_rig(out_dir: Path, stem: str, actor: Actor) -> None:
     arrays['bind_positions'] = np.linalg.inv(inverse_binds)[:, :3, 3] * scale
     arrays['scale'] = np.array(scale)
 
-    rest = skin.geometry.primitives[0].vertex
-    bound = (np.c_[rest, np.ones(len(rest))] @ np.asarray(skin.bind_shape_matrix, dtype=np.float64).T)[:, :3] * scale
-    pairs = np.asarray(skin.vertex_weight_index).reshape(-1, skin.nindices)
-    influence_bone = pairs[:, skin.offsets[0]]
-    influence_weight = skin.weights.data[pairs[:, skin.offsets[1]], 0]
-    counts = np.asarray(skin.vcounts)
-    starts = np.cumsum(counts) - counts
-
     materials = {material.id: material for material in dae.materials}
     parts = 0
-    for primitive in skin.geometry.primitives:
-        triangles = primitive if isinstance(primitive, collada.triangleset.TriangleSet) else primitive.triangleset()
-        material = materials.get(primitive.material)
-        rgba, image = (None, None) if material is None else _diffuse(material, actor.skin.parent)
-        if material is not None and rgba is None:
-            continue
-        textured = image is not None and len(triangles.texcoord_indexset) > 0
-        uv_index = triangles.texcoord_indexset[0] if textured else np.zeros_like(triangles.vertex_index)
-        corners = np.stack([triangles.vertex_index.ravel(), uv_index.ravel()], axis=1)
-        unique, inverse = np.unique(corners, axis=0, return_inverse=True)
-        source = unique[:, 0]
-        spans = counts[source]
-        within = np.arange(spans.sum()) - np.repeat(np.cumsum(spans) - spans, spans)
-        influences = np.repeat(starts[source], spans) + within
-        prefix = f'part{parts}_'
-        arrays[f'{prefix}vertices'] = bound[source]
-        arrays[f'{prefix}faces'] = inverse.reshape(-1, 3)
-        arrays[f'{prefix}rgba'] = np.array(rgba if rgba is not None else ())
-        arrays[f'{prefix}influence_vertex'] = np.repeat(np.arange(len(source)), spans)
-        arrays[f'{prefix}influence_bone'] = influence_bone[influences]
-        arrays[f'{prefix}influence_weight'] = influence_weight[influences]
-        arrays[f'{prefix}texture'] = np.array('')
-        if textured:
-            assert image is not None
-            uv = triangles.texcoordset[0][unique[:, 1]]
-            arrays[f'{prefix}uv'] = np.stack([uv[:, 0], 1.0 - uv[:, 1]], axis=1)
-            arrays[f'{prefix}texture'] = np.array(f'{stem}_{parts}.png')
-            small = image.convert('RGB')
-            small.thumbnail((_TEXTURE_PX, _TEXTURE_PX))
-            small.save(out_dir / f'{stem}_{parts}.png')
-        parts += 1
+    for skin in skins:
+        rest = skin.geometry.primitives[0].vertex
+        bound = (np.c_[rest, np.ones(len(rest))] @ np.asarray(skin.bind_shape_matrix, dtype=np.float64).T)[:, :3] * scale
+        pairs = np.asarray(skin.vertex_weight_index).reshape(-1, skin.nindices)
+        influence_bone = np.array([bones.index(str(name)) for name in skin.weight_joints.data[:, 0]])[pairs[:, skin.offsets[0]]]
+        influence_weight = skin.weights.data[pairs[:, skin.offsets[1]], 0]
+        counts = np.asarray(skin.vcounts)
+        starts = np.cumsum(counts) - counts
+        for primitive in skin.geometry.primitives:
+            triangles = primitive if isinstance(primitive, collada.triangleset.TriangleSet) else primitive.triangleset()
+            material = materials.get(primitive.material)
+            rgba, image = (None, None) if material is None else _diffuse(material, actor.skin.parent)
+            if material is not None and rgba is None:
+                continue
+            textured = image is not None and len(triangles.texcoord_indexset) > 0
+            uv_index = triangles.texcoord_indexset[0] if textured else np.zeros_like(triangles.vertex_index)
+            corners = np.stack([triangles.vertex_index.ravel(), uv_index.ravel()], axis=1)
+            unique, inverse = np.unique(corners, axis=0, return_inverse=True)
+            source = unique[:, 0]
+            spans = counts[source]
+            within = np.arange(spans.sum()) - np.repeat(np.cumsum(spans) - spans, spans)
+            influences = np.repeat(starts[source], spans) + within
+            prefix = f'part{parts}_'
+            arrays[f'{prefix}vertices'] = bound[source]
+            arrays[f'{prefix}faces'] = inverse.reshape(-1, 3)
+            arrays[f'{prefix}rgba'] = np.array(rgba if rgba is not None else ())
+            arrays[f'{prefix}influence_vertex'] = np.repeat(np.arange(len(source)), spans)
+            arrays[f'{prefix}influence_bone'] = influence_bone[influences]
+            arrays[f'{prefix}influence_weight'] = influence_weight[influences]
+            arrays[f'{prefix}texture'] = np.array('')
+            if textured:
+                assert image is not None
+                uv = triangles.texcoordset[0][unique[:, 1]]
+                arrays[f'{prefix}uv'] = np.stack([uv[:, 0], 1.0 - uv[:, 1]], axis=1)
+                arrays[f'{prefix}texture'] = np.array(f'{stem}_{parts}.png')
+                small = image.convert('RGB')
+                small.thumbnail((_TEXTURE_PX, _TEXTURE_PX))
+                small.save(out_dir / f'{stem}_{parts}.png')
+            parts += 1
     arrays['parts'] = np.array(parts)
     np.savez(out_dir / _RIG_FILE, **arrays)  # pyright: ignore[reportArgumentType]
 

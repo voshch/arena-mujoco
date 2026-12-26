@@ -132,6 +132,24 @@ def test_rig_poses_the_skin_by_its_clips_with_the_root_advance_removed(actor_sdf
     assert _skinned(rig, *walk.pose(1.0)) == _STANDING
 
 
+def test_a_walking_aid_is_a_second_skin_on_a_bone_of_its_own(actor_sdf: str):
+    mesh = Path(actor_sdf).parent / 'meshes' / 'person.dae'
+    person = mesh.read_text()
+    geometry = person.partition('<library_geometries>')[2].partition('</library_geometries>')[0]
+    skin = person.partition('<library_controllers>')[2].partition('</library_controllers>')[0]
+    cane_geometry = geometry.replace('id="g', 'id="h').replace('#g', '#h').replace('0 0 0 0 0 1 0 0 2 0.1 0 1', '3 0 0 3 0 1 3 0 2 3.1 0 1')
+    cane_skin = skin.replace('id="c', 'id="d').replace('#c', '#d').replace('#g', '#h').replace('Hips LeftLeg', 'Cane LeftLeg')
+    joint = f'<node id="Cane" sid="Cane" type="JOINT"><matrix sid="transform">{" ".join("1" if index % 5 == 0 else "0" for index in range(16))}</matrix></node>'
+    mesh.write_text(person.replace(geometry, geometry + cane_geometry).replace(skin, skin + cane_skin).replace('<node id="LeftLeg"', joint + '<node id="LeftLeg"', 1))
+
+    rig = actor_rig(actor_sdf)
+    body, cane = rig.parts
+    assert rig.bones == ('Hips', 'LeftLeg', 'Cane')
+    assert [len(vertices) for vertices in body.bone_vertices] == [2, 2, 0]
+    assert [len(vertices) for vertices in cane.bone_vertices] == [0, 2, 2]
+    assert (body.vertices[:, 0].max(), cane.vertices[:, 0].min()) == pytest.approx((0.1, 3.0))
+
+
 def _ry(angle: float) -> np.ndarray:
     return np.array([[math.cos(angle), 0.0, math.sin(angle)], [0.0, 1.0, 0.0], [-math.sin(angle), 0.0, math.cos(angle)]])
 
