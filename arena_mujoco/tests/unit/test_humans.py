@@ -20,7 +20,7 @@ from arena_mujoco import context
 from arena_mujoco.humans import Rig, SkinPart, Wire, _quaternions, _sole_pairs, _soles, actor_rig, clip_frames, joint_poses, quaternion_matrix, read_actor
 from arena_mujoco.scene import SceneStore
 from arena_mujoco.sensors.laser import cast_rays
-from arena_mujoco.services.SpawnPedestrians import reset_env, spawn_pedestrians_service, update_pedestrians
+from arena_mujoco.services.SpawnPedestrians import release_pedestrians, reset_env, spawn_pedestrians_service, update_pedestrians
 
 _IDENTITY = '1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1'
 _KNEE_REST = '1 0 0 0 0 1 0 0 0 0 1 1 0 0 0 1'
@@ -543,6 +543,67 @@ def test_people_spawned_together_with_their_actors_share_one_build_with_the_pool
     assert builds == [7]
     assert store.get_model(7).nskin == 2
     assert _skin_vertices(store, 7) == _shifted(_KNEE_UP, 3.0, -0.04) | _shifted(_KNEE_UP, 5.0, -0.04)
+
+
+@pytest.fixture
+def builds(store: SceneStore, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    builds: list[int] = []
+    recompile = store.recompile
+    store.ensure_env(7)
+    monkeypatch.setattr(store, 'recompile', lambda env_id: (builds.append(env_id), recompile(env_id))[1])
+    return builds
+
+
+def _request(people: dict[str, str], parked: tuple[str, ...] = ()) -> list[int]:
+    """Spawn people by their actors beside bodies kept for later, the results."""
+    request = SpawnPedestrians.Request(
+        pedestrians=[SpawnPedestrian(pedestrian=_pedestrian(f'env_7/peds/{name}', uri, 3.0)) for name, uri in people.items()],
+        parked=[SpawnPedestrian(pedestrian=_pedestrian('env_7/peds/expected', uri, 0.0)) for uri in parked],
+    )
+    return list(spawn_pedestrians_service.kwargs['callback'](request, SpawnPedestrians.Response()).results)
+
+
+def _other_actor(actor_sdf: str) -> str:
+    other = Path(actor_sdf).with_name('other.sdf')
+    other.write_text(Path(actor_sdf).read_text())
+    return str(other)
+
+
+def test_people_who_come_later_find_a_dressed_body_until_more_come_than_were_expected(store: SceneStore, actor_sdf: str, builds: list[int]):
+    assert _request({'doctor': actor_sdf}, (actor_sdf, actor_sdf)) == [SpawnPedestrians.Response.SUCCESS]
+    assert builds == [7]
+    assert store.get_model(7).nskin == 3
+    assert _skin_vertices(store, 7) >= _shifted(_KNEE_UP, 3.0, -0.04)
+    assert _request({'flow_1': actor_sdf}) == _request({'flow_2': actor_sdf}) == [SpawnPedestrians.Response.SUCCESS]
+    assert builds == [7]
+    assert _request({'flow_3': actor_sdf}) == [SpawnPedestrians.Response.SUCCESS]
+    assert builds == [7, 7]
+
+
+def test_a_person_in_another_actor_leaves_the_kept_bodies_alone(store: SceneStore, actor_sdf: str, builds: list[int]):
+    _request({}, (actor_sdf,))
+    _request({'visitor': _other_actor(actor_sdf)})
+    assert builds == [7, 7]
+    _request({'flow_1': actor_sdf})
+    assert builds == [7, 7]
+
+
+def test_the_next_episode_finds_the_kept_bodies_again(store: SceneStore, actor_sdf: str, builds: list[int]):
+    _request({'doctor': actor_sdf}, (actor_sdf, actor_sdf))
+    _request({'flow_1': actor_sdf})
+    release_pedestrians('env_7/peds/doctor')
+    _request({'doctor': actor_sdf}, (actor_sdf, actor_sdf))
+    release_pedestrians('env_7/peds/flow_1')
+    _request({'flow_2': actor_sdf})
+    _request({'flow_3': actor_sdf})
+    assert builds == [7]
+
+
+def test_no_more_bodies_are_kept_than_the_pool_holds(store: SceneStore, actor_sdf: str, builds: list[int]):
+    assert _request({'doctor': actor_sdf}, (actor_sdf,) * 80) == [SpawnPedestrians.Response.SUCCESS]
+    assert store.get_model(7).nskin == 64
+    assert _request({'visitor': _other_actor(actor_sdf)}) == [SpawnPedestrians.Response.SUCCESS]
+    assert builds == [7, 7]
 
 
 def test_people_spawned_without_an_actor_still_get_the_pool_built(store: SceneStore):
