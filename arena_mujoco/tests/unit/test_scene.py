@@ -1,6 +1,7 @@
 import gc
 import io
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import mujoco
@@ -640,3 +641,32 @@ def test_a_compile_hands_the_memory_it_freed_back(store: SceneStore):
     store.recompile(0)
     held = _rss_mb()
     assert held - _trimmed_rss_mb() < 10.0
+
+
+def _half_body(spec: mujoco.MjSpec) -> None:
+    spec.worldbody.add_body(name='env_0/half').add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname='nowhere')
+
+
+def _refused_name(spec: mujoco.MjSpec) -> None:
+    spec.worldbody.add_body(name='crate')
+
+
+def _attached_with_a_taken_name(spec: mujoco.MjSpec) -> None:
+    other = mujoco.MjSpec()
+    other.worldbody.add_body(name='crate')
+    spec.worldbody.add_frame().attach_body(other.body('crate'), '', '')
+
+
+@pytest.mark.parametrize('leave', [_half_body, _refused_name, _attached_with_a_taken_name])
+def test_a_builder_that_fails_leaves_no_body_behind(store: SceneStore, leave: Callable[[mujoco.MjSpec], None]):
+    def fail(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        leave(spec)
+        raise ValueError('half')
+
+    store.add_body(0, _box('crate', (0.0, 0.0, 1.0)))
+    store.alloc_mocap(0, 1)
+    with pytest.raises(ValueError):
+        store.add_body(0, fail)
+    store.recompile(0)
+    assert [body.name for body in store.get_spec(0).worldbody.bodies] == ['crate', store._envs[0].mocap_names[0]]
+    assert store.get_model(0).body('crate').pos[2] == 1.0

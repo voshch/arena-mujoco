@@ -286,6 +286,17 @@ def _delete_gone(scene: _EnvScene) -> None:
     scene.deleted = True
 
 
+def _delete_unregistered(scene: _EnvScene) -> None:
+    """Delete the bodies in the world a failed builder left, the ones without a name of the scene or with one an earlier body holds."""
+    names = set(scene.names)
+    for body in list(scene.spec.worldbody.bodies):
+        if body.name in names:
+            names.remove(body.name)
+            continue
+        scene.spec.delete(body)
+        scene.deleted = True
+
+
 def _hide(model: mujoco.MjModel, names: set[str]) -> None:
     """Take the named bodies and all below them out of sight and reach of cameras, rays and contacts in the compiled model."""
     below = np.zeros(model.nbody, dtype=bool)
@@ -543,7 +554,11 @@ class SceneStore:
         _delete_gone(scene)
         _drop_orphans(scene)
         scene.removed_at = -math.inf
-        body = body_builder(scene.spec)
+        try:
+            body = body_builder(scene.spec)
+        except Exception:
+            _delete_unregistered(scene)
+            raise
         name = self._assign_name(scene, body)
         scene.names.add(name)
         if velocity is not None or comb:
