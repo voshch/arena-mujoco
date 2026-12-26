@@ -352,8 +352,9 @@ def ensure_texture_material(
     if known is not None:
         return known
 
+    file = _texture_file(image_path)
     tex = spec.add_texture(name=f'tex_{next(_tex_counter)}', type=mujoco.mjtTexture.mjTEXTURE_2D)
-    tex.file = _texture_file(image_path)
+    tex.file = file
     cache.add(None, tex)
 
     mat = spec.add_material(name=f'mat_{next(_mat_counter)}')

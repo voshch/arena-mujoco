@@ -1,4 +1,5 @@
 import itertools
+import logging
 from pathlib import Path
 
 import mujoco
@@ -383,6 +384,21 @@ def test_material_without_images_takes_its_declared_diffuse_color(store: SceneSt
     model, material = _material(store, tmp_path, 'export material Sample(\n    color diffuse_tint = color(0.838f, 0.802f, 0.775f) [[\n')
     assert model.mat_texid[material, mujoco.mjtTextureRole.mjTEXROLE_RGB] == -1
     assert model.mat_rgba[material] == pytest.approx((0.838, 0.802, 0.775, 1.0))
+
+
+def test_a_material_whose_picture_is_missing_is_named_and_still_compiles(store: SceneStore, tmp_path: Path):
+    messages: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger('arena_mujoco.mesh_mat')
+    logger.addHandler(handler)
+    try:
+        model, material = _material(store, tmp_path, 'x = texture_2d("./jersey_diff.jpg");\n')
+    finally:
+        logger.removeHandler(handler)
+    assert model.mat_texid[material, mujoco.mjtTextureRole.mjTEXROLE_RGB] == -1
+    assert model.ntex == 0
+    assert ["'Sample'" in message and 'jersey_diff.jpg' in message for message in messages] == [True]
 
 
 def test_box_prim_wears_its_material_and_a_bare_one_stays_plain(store: SceneStore, tmp_path: Path):
