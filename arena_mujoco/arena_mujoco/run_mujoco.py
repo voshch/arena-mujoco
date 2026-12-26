@@ -174,7 +174,10 @@ class MujocoController(SceneNode):
 
     def _step_n(self, n: int) -> float:
         self._gather.finish()
-        self._scene_store.compile_dirty()
+        if self._paused:
+            self._scene_store.compile_movable()
+        else:
+            self._scene_store.compile_dirty()
         self._advance(n)
         return self._scene_store.time
 

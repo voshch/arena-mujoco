@@ -710,3 +710,25 @@ def test_the_time_another_env_builds_is_no_pause_between_boxes(store: SceneStore
     clock[0] += 0.3
     store.compile_dirty(idle=True)
     assert store.get_model(0) is not model
+
+
+@pytest.mark.parametrize(('built', 'added', 'waits'), [(False, False, True), (True, False, False), (False, True, False)])
+def test_only_an_env_without_a_joint_steps_before_its_additions_are_built(store: SceneStore, built: bool, added: bool, waits: bool):
+    store.add_body(0, _box('floor', (0.0, 0.0, 0.0), free=built))
+    store.recompile(0)
+    model = store.get_model(0)
+    store.add_body(0, _box('leaf', (3.0, 0.0, 1.0), free=added))
+    store.compile_movable()
+    assert (store.get_model(0) is model) is waits
+    store.step(5)
+    assert store.get_data(0).time == pytest.approx(store.time)
+    store.compile_dirty()
+    assert store.find(0, 'leaf')
+    assert store.get_model(0).body('leaf').pos[0] == 3.0
+
+
+def test_an_env_without_a_model_is_built_before_a_step(store: SceneStore):
+    scene = store._envs[0]
+    scene.model, scene.data, scene.dirty = None, None, True
+    store.compile_movable()
+    assert store.get_model(0) is not None

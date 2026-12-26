@@ -641,6 +641,12 @@ class SceneStore:
             if not idle or (now - scene.removed_at >= _REMOVAL_SETTLE_S and now - max(scene.added_at, self._built_at) >= settle_s):
                 self._compile_if_dirty(env_id)
 
+    def compile_movable(self) -> None:
+        """Recompile every changed env in which something has a joint, a step leaves all others as they are."""
+        for env_id, scene in self._envs.items():
+            if scene.dirty and (scene.model is None or scene.model.nv or scene.spec.joints):
+                self._compile_if_dirty(env_id)
+
     def _compile_if_dirty(self, env_id: int) -> None:
         if not self._envs[env_id].dirty:
             return
