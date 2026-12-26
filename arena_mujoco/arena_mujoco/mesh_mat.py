@@ -24,6 +24,7 @@ from PIL import Image
 
 from arena_assets import hulls
 from arena_mujoco.lights import glow_material
+from arena_mujoco.scene import AssetCache, MeshAsset
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -32,7 +33,6 @@ if TYPE_CHECKING:
     import trimesh.visual
     from arena_mujoco_msgs.msg import Material as MaterialMsg
 
-    from arena_mujoco.scene import AssetCache
 
 TILE_M = 1.0
 
@@ -57,7 +57,6 @@ _logger = logging.getLogger(__name__)
 
 _mat_counter = itertools.count(1)
 _tex_counter = itertools.count(1)
-_mesh_counter = itertools.count(1)
 
 
 @dataclass(frozen=True)
@@ -529,32 +528,22 @@ def add_plane_body(
     return body
 
 
-def _mesh_asset(spec: mujoco.MjSpec, cache: AssetCache, file: str, scale: tuple[float, float, float]) -> str:
+def _mesh_asset(cache: AssetCache, file: str, scale: tuple[float, float, float]) -> str:
     """Name of the mesh asset for file at scale."""
     mesh_cache_key = ('mesh', file, tuple(scale))
     mesh_name = cache.get(mesh_cache_key)
     if mesh_name is None:
-        mesh = spec.add_mesh()
-        mesh.name = f'mesh_{next(_mesh_counter)}'
-        mesh.file = file
-        mesh.scale = list(scale)
-        mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL
-        mesh_name = cache.add(mesh_cache_key, mesh)
+        mesh_name = cache.add_mesh(mesh_cache_key, MeshAsset(scale, file=file))
     return mesh_name
 
 
-def _piece_asset(spec: mujoco.MjSpec, cache: AssetCache, points: np.ndarray, scale: tuple[float, float, float]) -> str:
+def _piece_asset(cache: AssetCache, points: np.ndarray, scale: tuple[float, float, float]) -> str:
     """Name of the mesh asset for the convex piece around points at scale."""
     flat = np.asarray(points, dtype=np.float64).ravel()
     piece_key = ('piece', flat.tobytes(), tuple(scale))
     mesh_name = cache.get(piece_key)
     if mesh_name is None:
-        mesh = spec.add_mesh()
-        mesh.name = f'mesh_{next(_mesh_counter)}'
-        mesh.uservert = flat
-        mesh.scale = list(scale)
-        mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
-        mesh_name = cache.add(piece_key, mesh)
+        mesh_name = cache.add_mesh(piece_key, MeshAsset(scale, vertices=flat))
     return mesh_name
 
 
@@ -572,7 +561,7 @@ def add_part_geoms(
     for part in parts:
         geom = body.add_geom()
         geom.type = mujoco.mjtGeom.mjGEOM_MESH
-        geom.meshname = _mesh_asset(spec, cache, part.file, scale)
+        geom.meshname = _mesh_asset(cache, part.file, scale)
         geom.pos = list(pos)
         geom.group = group
         material = part_material(spec, cache, part)
@@ -600,7 +589,7 @@ def add_glow_geoms(
             material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = spec.material(ensure_texture_material(spec, cache, part.texture, tiled=False)).textures[mujoco.mjtTextureRole.mjTEXROLE_RGB]
         geom = body.add_geom()
         geom.type = mujoco.mjtGeom.mjGEOM_MESH
-        geom.meshname = _mesh_asset(spec, cache, part.file, scale)
+        geom.meshname = _mesh_asset(cache, part.file, scale)
         geom.material = cache.add(None, material)
         geom.contype = 0
         geom.conaffinity = 0
@@ -618,20 +607,20 @@ def add_hull_geoms(
     for points in pieces:
         geom = body.add_geom()
         geom.type = mujoco.mjtGeom.mjGEOM_MESH
-        geom.meshname = _piece_asset(spec, cache, points, scale)
+        geom.meshname = _piece_asset(cache, points, scale)
         geom.group = COLLISION_GROUP
         geoms.append(geom)
     return geoms
 
 
-def scale_body(spec: mujoco.MjSpec, cache: AssetCache, body: mujoco.MjsBody, scale: tuple[float, float, float]) -> None:
+def scale_body(cache: AssetCache, body: mujoco.MjsBody, scale: tuple[float, float, float]) -> None:
     """Resize a compiled prim body: a box takes scale as its side lengths, a mesh geom its file at that scale."""
     for geom in body.geoms:
         if geom.type == mujoco.mjtGeom.mjGEOM_BOX:
             geom.size = [max(side, _MIN_BOX_M) / 2.0 for side in scale]
         elif geom.type == mujoco.mjtGeom.mjGEOM_MESH:
-            mesh = spec.mesh(geom.meshname)
-            geom.meshname = _mesh_asset(spec, cache, mesh.file, scale) if mesh.file else _piece_asset(spec, cache, np.asarray(mesh.uservert), scale)
+            mesh = cache.meshes[geom.meshname]
+            geom.meshname = _mesh_asset(cache, mesh.file, scale) if mesh.vertices is None else _piece_asset(cache, mesh.vertices, scale)
 
 
 def add_mesh_geoms(

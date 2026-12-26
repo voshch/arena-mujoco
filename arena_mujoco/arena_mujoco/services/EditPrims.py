@@ -37,7 +37,7 @@ def _edit_prims_cb(
 
         if request.scale:
             scale = (prim.scale.x, prim.scale.y, prim.scale.z)
-            ok = min(scale) > 0.0 and store.edit_body(env_id, prim.name, lambda spec, body, scale=scale: scale_body(spec, store.asset_cache(env_id), body, scale)) and ok
+            ok = min(scale) > 0.0 and store.edit_body(env_id, prim.name, lambda _, body, scale=scale: scale_body(store.asset_cache(env_id), body, scale)) and ok
 
         if request.velocity:
             ok = store.set_body_velocity(env_id, prim.name, (prim.velocity.x, prim.velocity.y, prim.velocity.z)) and ok

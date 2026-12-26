@@ -174,7 +174,7 @@ class MujocoController(SceneNode):
         return self._scene_store.time
 
     def _tick(self) -> None:
-        self._scene_store.compile_dirty()
+        self._scene_store.compile_dirty(idle=self._paused)
         if self._paused:
             hooks.run_pumps()
         else:
