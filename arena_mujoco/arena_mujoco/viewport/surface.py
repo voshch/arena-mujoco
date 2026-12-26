@@ -57,7 +57,7 @@ def _pose(msg: geometry_msgs.msg.Pose) -> Pose:
 
 
 class Viewport:
-    """Free camera over env_id, driven through the viewport contract and mirrored onto the passive viewer while one is open. Another simulator holds the contract when it is not `served`."""
+    """Free camera over env_id, driven through the viewport contract and mirrored onto the viewer while one is open. Another simulator holds the contract when it is not `served`."""
 
     def __init__(self, node: rclpy.node.Node, store: SceneStore, env_id: int, viewer: Callable[[], mujoco.viewer.Handle | None], served: bool = True) -> None:
         self._node = node

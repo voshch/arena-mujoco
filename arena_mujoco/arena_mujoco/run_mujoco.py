@@ -6,6 +6,7 @@ import signal
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 
 os.environ.setdefault('MUJOCO_GL', 'egl')
 
@@ -30,16 +31,18 @@ from arena_mujoco.scene_node import SceneNode
 from arena_mujoco.services.SpawnCeilings import CEILING_GROUP  # noqa: E402
 from arena_mujoco.services.utils import SERVICE_QOS  # noqa: E402
 from arena_mujoco.stamp import make_stamp
-from arena_mujoco.viewport.cutaway import HIDDEN_GROUP, grouped
+from arena_mujoco.viewport.cutaway import park
 from arena_mujoco.viewport.surface import Viewport  # noqa: E402
 
+if TYPE_CHECKING:
+    import mujoco.viewer
+
 try:
-    import mujoco.viewer as _mj_viewer
+    from arena_mujoco.viewport import window as _window
 except Exception:  # noqa: BLE001 - a missing GL stack must not break headless runs
-    _mj_viewer = None
+    _window = None
 
 _VIEWER_PERIOD_S = 1.0 / 30.0
-_VIEWER_COPY_TIMEOUT_S = 5.0
 
 _VIEWER_ENV = 0
 _VIEWER_ELEVATION_DEG = -50.0
@@ -80,15 +83,11 @@ class MujocoController(SceneNode):
         super().__init__(scene_store)
 
         self._paused = False
-        self._headless = headless or _mj_viewer is None
+        self._headless = headless or _window is None
         self._viewer = None
         self._viewer_loaded: tuple[mujoco.MjModel, mujoco.MjData] | None = None
-        self._viewer_frame: tuple[mujoco.MjModel, mujoco.MjData, tuple[int, bytes]] | None = None
-        self._viewer_edits = (0, b'')
         self._viewer_view: tuple[tuple[float, ...], float] | None = None
-        self._viewer_idle = threading.Event()
         self._viewer_due = 0.0
-        self._viewer_wake = threading.Event()
         self._viewer_thread: threading.Thread | None = None
 
         self.__pause_srv = self.create_service(
@@ -206,7 +205,7 @@ class MujocoController(SceneNode):
         self._clock_pub.publish(rosgraph_msgs.msg.Clock(clock=make_stamp(self._scene_store.time)))
 
     def _update_viewer(self) -> None:
-        """Hand env 0's state to the native passive viewer at most every _VIEWER_PERIOD_S wall seconds, skipping while it still draws the last one."""
+        """Copy env 0's state for the viewer at most every _VIEWER_PERIOD_S wall seconds, skipping while it loads a model."""
         if self._headless:
             return
         now = time.monotonic()
@@ -218,65 +217,45 @@ class MujocoController(SceneNode):
         if model is None or data is None:
             return
         if self._viewer is None:
-            frame = (model, mujoco.MjData(model))
-            assert _mj_viewer is not None
+            assert _window is not None
+            shown = mujoco.MjData(model)
+            mujoco.mj_copyData(shown, model, data)
             try:
-                self._viewer = _mj_viewer.launch_passive(*frame)
+                self._viewer = _window.open_window(model, shown)
             except Exception as exc:  # noqa: BLE001 - no display, fall back to headless
                 self.get_logger().warn(f'MuJoCo viewer unavailable, continuing headless: {exc}')
                 self._headless = True
                 return
             self._viewer.opt.geomgroup[CEILING_GROUP] = 0
-            self._viewer.opt.geomgroup[HIDDEN_GROUP] = 0
-            self._viewer_loaded = frame
-            self._viewer_frame = (*frame, (self._scene_store.model_edits(_VIEWER_ENV), b''))
-            self._viewer_edits = self._viewer_frame[2]
-            self._viewer_idle.set()
-            self._viewer_thread = threading.Thread(target=self._draw_frames, name='mj_viewer', daemon=True)
-            self._viewer_thread.start()
-            self.get_logger().info('MuJoCo passive viewer attached to env 0')
+            self._viewer_loaded = (model, shown)
+            self.get_logger().info('MuJoCo viewer attached to env 0')
         if not self._viewer.is_running():
             self._close_viewer()
             self._headless = True
             return
-        if not self._viewer_idle.is_set():
+        if self._viewer_thread is not None and self._viewer_thread.is_alive():
             return
-        if lighting(_VIEWER_ENV).dress(model, data, self._viewport.eye):
-            self._scene_store.note_model_edit(_VIEWER_ENV)
-        assert self._viewer_frame is not None
-        shown = self._viewer_frame[1] if self._viewer_frame[0] is model else mujoco.MjData(model)
-        mujoco.mj_copyData(shown, model, data)
+        assert self._viewer_loaded is not None
+        if self._viewer_loaded[0] is not model:
+            shown = mujoco.MjData(model)
+            mujoco.mj_copyData(shown, model, data)
+            self._viewer_thread = threading.Thread(target=self._load_viewer, args=(self._viewer, model, shown), name='mj_viewer', daemon=True)
+            self._viewer_thread.start()
+            return
+        shown = self._viewer_loaded[1]
         hidden = self._viewport.hidden_in_viewer(model, data)
-        edits = (self._scene_store.model_edits(_VIEWER_ENV), hidden.tobytes())
-        self._viewer_frame = (model, shown, edits)
-        self._viewer_idle.clear()
-        if not len(hidden) or (edits == self._viewer_edits and self._viewer_loaded is not None and self._viewer_loaded[0] is model):
-            self._viewer_wake.set()
-            return
-        with grouped(model, hidden):
-            self._viewer_wake.set()
-            self._viewer_idle.wait(_VIEWER_COPY_TIMEOUT_S)
+        with self._viewer.lock():
+            if lighting(_VIEWER_ENV).dress(model, data, self._viewport.eye):
+                self._scene_store.note_model_edit(_VIEWER_ENV)
+            mujoco.mj_copyData(shown, model, data)
+            park(shown, hidden)
 
-    def _draw_frames(self) -> None:
-        """Viewer thread: show each handed-over frame, loading the model first when a recompile swapped it."""
-        while True:
-            self._viewer_wake.wait()
-            self._viewer_wake.clear()
-            viewer, frame, loaded = self._viewer, self._viewer_frame, self._viewer_loaded
-            if viewer is None or frame is None or loaded is None:
-                return
-            model, shown, edits = frame
-            if loaded[0] is not model:
-                sim = viewer._get_sim()  # noqa: SLF001 - the only entry to swap a passive viewer's model
-                if sim is None:
-                    return
-                sim.load(model, shown, '')
-                self._viewer_loaded = (model, shown)
-                self._viewer_edits = edits
-                self._frame_world(viewer, model, shown)
-            viewer.sync(state_only=edits == self._viewer_edits)
-            self._viewer_edits = edits
-            self._viewer_idle.set()
+    def _load_viewer(self, viewer: "mujoco.viewer.Handle", model: mujoco.MjModel, shown: mujoco.MjData) -> None:
+        """Viewer thread: swap the window to the model of a recompile, then drop the last references to the one before."""
+        assert _window is not None
+        if _window.load(viewer, model, shown):
+            self._viewer_loaded = (model, shown)
+            self._frame_world(viewer, model, shown)
 
     def _frame_world(self, viewer: "mujoco.viewer.Handle", model: mujoco.MjModel, shown: mujoco.MjData) -> None:
         """Point the free camera at everything standing in the env, unless the user moved it since the last framing."""
@@ -296,14 +275,12 @@ class MujocoController(SceneNode):
 
     def _close_viewer(self) -> None:
         viewer, self._viewer = self._viewer, None
-        self._viewer_wake.set()
         if self._viewer_thread is not None:
             self._viewer_thread.join(timeout=2.0)
             self._viewer_thread = None
         if viewer is not None:
             viewer.close()
         self._viewer_loaded = None
-        self._viewer_frame = None
         self._viewer_view = None
 
     def destroy_node(self) -> None:
