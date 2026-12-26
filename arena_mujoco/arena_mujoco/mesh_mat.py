@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 import mujoco
 import numpy as np
-from arena_simulation_setup.utils.material import MdlUtil
+from arena_simulation_setup.utils.material import TILE_M, MdlUtil
 from PIL import Image
 
 from arena_assets import hulls
@@ -33,8 +33,6 @@ if TYPE_CHECKING:
     import trimesh.visual
     from arena_mujoco_msgs.msg import Material as MaterialMsg
 
-
-TILE_M = 1.0
 
 _NATIVE_MESH_EXTS = ('.obj', '.stl', '.msh')
 _MAX_MESH_FACES = 200_000
