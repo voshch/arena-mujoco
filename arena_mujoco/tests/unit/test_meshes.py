@@ -427,6 +427,23 @@ def test_a_material_whose_picture_is_missing_is_named_and_still_compiles(store: 
     assert ["'Sample'" in message and 'jersey_diff.jpg' in message for message in messages] == [True]
 
 
+def test_the_annotation_of_a_material_comes_before_its_mdl(store: SceneStore, tmp_path: Path):
+    Image.new('RGB', (8, 8), (90, 60, 30)).save(tmp_path / 'stated.png')
+    Image.new('RGB', (8, 8), (0, 255, 0)).save(tmp_path / 'cork_diff.png')
+    (tmp_path / 'annotation.yaml').write_text('texture: stated.png\ncolor: "#808080"\ntexture_size: [0.5, 0.25]\n')
+    model, material = _material(store, tmp_path, 'diffuse_texture: texture_2d("./cork_diff.png");\n')
+    texture = model.mat_texid[material, mujoco.mjtTextureRole.mjTEXROLE_RGB]
+    assert tuple(model.tex_data[model.tex_adr[texture] : model.tex_adr[texture] + 3]) == (90, 60, 30)
+    assert model.mat_rgba[material] == pytest.approx((128 / 255, 128 / 255, 128 / 255, 1.0))
+    assert model.mat_texrepeat[material] == pytest.approx((4.0, 8.0))
+
+
+def test_a_stated_color_replaces_the_guessed_one(store: SceneStore, tmp_path: Path):
+    (tmp_path / 'annotation.yaml').write_text('color: "#B0ADAA"\n')
+    model, material = _material(store, tmp_path, 'color diffuse_tint = color(0.838f, 0.802f, 0.775f)\n')
+    assert model.mat_rgba[material] == pytest.approx((176 / 255, 173 / 255, 170 / 255, 1.0))
+
+
 def test_box_prim_wears_its_material_and_a_bare_one_stays_plain(store: SceneStore, tmp_path: Path):
     from arena_mujoco import context
     from arena_mujoco.services.SpawnPrims import _add_prim
