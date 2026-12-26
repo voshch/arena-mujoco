@@ -22,7 +22,7 @@ from arena_mujoco.scene import MOCAP_CAPSULE_SUFFIX, RejectedBodies
 from .utils import Service
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
 _POOL_SIZE = 64
 
@@ -210,8 +210,14 @@ def place_pedestrian(name: str, pose: Pose, teleport: bool = False) -> bool:
 
 def update_pedestrians(pedestrians: Sequence[Pedestrian]) -> None:
     """Move spawned pedestrians to their poses and pose their bones from the wire's body pose (from a clip without one), first dressing each in the actor its model_uri names (read once per name)."""
+    _dress_named(pedestrians)
+    _pose(pedestrians)
+
+
+def _dress_named(pedestrians: Sequence[Pedestrian], unbuilt: Iterable[int] = ()) -> None:
+    """Dress pedestrians in the actors they name for the first time, one build for all of an env, which the envs in unbuilt get either way."""
     store = context.get_scene_store()
-    changed: dict[int, list[int]] = {}
+    changed: dict[int, list[int]] = {env_id: [] for env_id in unbuilt}
     for pedestrian in pedestrians:
         entry = _registry.get(pedestrian.name)
         uri = pedestrian.model_uri
@@ -233,6 +239,9 @@ def update_pedestrians(pedestrians: Sequence[Pedestrian]) -> None:
                 _dress(env_id, handle, None)
                 _dressed[(env_id, handle)] = ''
             store.recompile(env_id)
+
+
+def _pose(pedestrians: Sequence[Pedestrian]) -> None:
     jointed = []
     for pedestrian in pedestrians:
         entry = _registry.get(pedestrian.name)
@@ -279,14 +288,14 @@ def _parse_env_id(name: str) -> int | None:
 
 
 def _take_handle(env_id: int) -> int | None:
-    """Return a free mocap handle for env_id, allocating the pool lazily."""
+    """Return a free mocap handle for env_id, adding the pool to the spec with the first."""
     store = context.get_scene_store()
     free = _env_free_handles.setdefault(env_id, [])
     if not free:
         if env_id in _env_pool_allocated:
             return None
         _env_pool_allocated.add(env_id)
-        handles = store.alloc_mocap(env_id, _POOL_SIZE)
+        handles = store.alloc_mocap(env_id, _POOL_SIZE, build=False)
         free.extend(handles)
     return free.pop()
 
@@ -328,6 +337,7 @@ def _spawn_pedestrians_cb(
 ) -> SpawnPedestrians.Response:
     store = context.get_scene_store()
     results: list[int] = []
+    pooled = set(_env_pool_allocated)
     for sp in request.pedestrians:
         name: str = sp.pedestrian.name
         env_id = _parse_env_id(name)
@@ -341,7 +351,9 @@ def _spawn_pedestrians_cb(
             continue
         _registry[name] = (env_id, handle)
         results.append(SpawnPedestrians.Response.SUCCESS)
-    update_pedestrians([sp.pedestrian for sp in request.pedestrians])
+    pedestrians = [sp.pedestrian for sp in request.pedestrians]
+    _dress_named(pedestrians, _env_pool_allocated - pooled)
+    _pose(pedestrians)
     response.results = results
     return response
 

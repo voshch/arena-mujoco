@@ -530,6 +530,29 @@ def test_spawned_pedestrian_wears_its_skin_for_cameras_and_keeps_the_capsule_for
     assert ranges[0] == pytest.approx(3.0 - 0.25, abs=1e-3)
 
 
+def test_people_spawned_together_with_their_actors_share_one_build_with_the_pool(store: SceneStore, actor_sdf: str, monkeypatch: pytest.MonkeyPatch):
+    builds: list[int] = []
+    recompile = store.recompile
+    monkeypatch.setattr(store, 'recompile', lambda env_id: (builds.append(env_id), recompile(env_id))[1])
+    store.ensure_env(7)
+    builds.clear()
+    people = [_pedestrian(f'env_7/peds/{name}', uri, x) for name, uri, x in (('doctor', actor_sdf, 3.0), ('nurse', actor_sdf, 5.0), ('plain', '', 7.0))]
+    response = spawn_pedestrians_service.kwargs['callback'](SpawnPedestrians.Request(pedestrians=[SpawnPedestrian(pedestrian=person) for person in people]), SpawnPedestrians.Response())
+    assert list(response.results) == [SpawnPedestrians.Response.SUCCESS] * 3
+    update_pedestrians(people)
+    assert builds == [7]
+    assert store.get_model(7).nskin == 2
+    assert _skin_vertices(store, 7) == _shifted(_KNEE_UP, 3.0, -0.04) | _shifted(_KNEE_UP, 5.0, -0.04)
+
+
+def test_people_spawned_without_an_actor_still_get_the_pool_built(store: SceneStore):
+    assert _spawn('env_7/peds/plain', '', 6.0) == SpawnPedestrians.Response.SUCCESS
+    model, data = store.get_model(7), store.get_data(7)
+    mujoco.mj_forward(model, data)
+    assert model.nskin == 0
+    assert (np.abs(data.xpos[:, 0] - 6.0) < 1e-6).any()
+
+
 def test_walking_pedestrian_plays_the_walk_clip_by_distance_and_stands_in_idle(store: SceneStore, actor_sdf: str):
     _spawn('env_7/peds/doctor', actor_sdf, 3.0)
     assert _skin_vertices(store, 7) == _shifted(_KNEE_UP, 3.0, -0.04)

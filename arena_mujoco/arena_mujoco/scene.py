@@ -964,8 +964,8 @@ class SceneStore:
         elif scenes:
             list(self._pool.map(_step_scene, scenes, itertools.repeat(n)))
 
-    def alloc_mocap(self, env_id: int, count: int) -> list[int]:
-        """Pre-create count mocap bodies (capsule geom) parked offscreen, returns their handles."""
+    def alloc_mocap(self, env_id: int, count: int, *, build: bool = True) -> list[int]:
+        """Pre-create count mocap bodies (capsule geom) parked offscreen, returns their handles. Without build they wait for the next compile."""
         scene = self._require(env_id)
         handles: list[int] = []
         for _ in range(count):
@@ -984,11 +984,12 @@ class SceneStore:
             scene.names.add(name)
             handles.append(handle)
         scene.dirty = True
-        self.recompile(env_id)
+        if build:
+            self.recompile(env_id)
         return handles
 
     def edit_mocap(self, env_id: int, handle: int, edit: Callable[[mujoco.MjSpec, mujoco.MjsBody], None]) -> None:
-        """Run edit(spec, body) on a compiled mocap body and mark the env for recompile."""
+        """Run edit(spec, body) on a mocap body and mark the env for recompile."""
         scene = self._require(env_id)
         edit(scene.spec, scene.spec.body(scene.mocap_names[handle]))
         scene.dirty = True
