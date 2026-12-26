@@ -11,10 +11,11 @@ import numpy as np
 import pytest
 from arena_people_msgs.msg import Pedestrian, SpawnPedestrian
 from arena_people_msgs.srv import SpawnPedestrians
+from arena_simulation_setup.testing import make_rig
+from PIL import Image
+
 from arena_assets.rig import Rig as BodyRig
 from arena_assets.rig import write_rig
-from arena_simulation_setup.testing import make_rig
-
 from arena_mujoco import context
 from arena_mujoco.humans import Rig, SkinPart, Wire, _quaternions, _sole_pairs, _soles, actor_rig, clip_frames, joint_poses, quaternion_matrix, read_actor
 from arena_mujoco.scene import SceneStore
@@ -177,6 +178,23 @@ def _knee_wire(angle: float) -> Wire:
 def _rigged(actor_sdf: str, rig: BodyRig) -> Rig:
     write_rig(Path(actor_sdf).with_suffix('.rig'), rig)
     return actor_rig(actor_sdf)
+
+
+def test_triangles_on_a_clear_part_of_the_picture_are_left_out(actor_sdf: str):
+    folder = Path(actor_sdf).parent / 'meshes'
+    picture = Image.new('RGBA', (64, 64), (90, 60, 40, 255))
+    picture.paste((182, 195, 255, 0), (32, 0, 64, 32))
+    picture.save(folder / 'eye.png')
+    surface = '<newparam sid="s"><surface type="2D"><init_from>eye</init_from></surface></newparam><newparam sid="p"><sampler2D><source>s</source></sampler2D></newparam>'
+    uv = '<source id="g-uv"><float_array id="g-uv-a" count="12">0.1 0.1 0.4 0.1 0.1 0.4 0.6 0.6 0.9 0.6 0.6 0.9</float_array><technique_common><accessor source="#g-uv-a" count="6" stride="2"><param name="S" type="float"/><param name="T" type="float"/></accessor></technique_common></source>'
+    skin = _SKIN.replace('<library_effects>', '<library_images><image id="eye"><init_from>eye.png</init_from></image></library_images><library_effects>')
+    skin = skin.replace('<technique sid="common">', f'{surface}<technique sid="common">').replace('<color>0.2 0.4 0.6 1</color>', '<texture texture="p" texcoord="UV"/>')
+    skin = skin.replace('<vertices id="g-v">', f'{uv}<vertices id="g-v">').replace('offset="0"/><p>0 1 3 1 2 3</p>', 'offset="0"/><input semantic="TEXCOORD" source="#g-uv" offset="1" set="0"/><p>0 0 1 1 3 2 1 3 2 4 3 5</p>')
+    skin = skin.replace('</triangles>', '</triangles><triangles material="mat" count="1"><input semantic="VERTEX" source="#g-v" offset="0"/><input semantic="TEXCOORD" source="#g-uv" offset="1" set="0"/><p>1 3 2 4 3 5</p></triangles>')
+    (folder / 'person.dae').write_text(skin)
+    (part,) = actor_rig(actor_sdf).parts
+    assert part.texture is not None
+    assert {tuple(vertex) for vertex in part.vertices[part.faces.ravel()].round(4).tolist()} == {(0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.1, 0.0, 1.0)}
 
 
 def test_wire_joint_rotations_turn_leg_bones_from_their_bind_rest(actor_sdf: str):
