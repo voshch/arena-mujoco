@@ -537,7 +537,7 @@ def test_edit_prims_sets_the_velocity_of_non_static_prims_only(store: SceneStore
     assert store.get_body_pose(0, 'crate')[0] == pytest.approx((5.0, 0.0, 1.0))
 
 
-def test_link_visual_with_a_missing_mesh_is_dropped_and_the_robot_still_loads(tmp_path: Path):
+def test_link_visual_with_a_missing_mesh_is_replaced_by_the_collision_shape(tmp_path: Path):
     from arena_mujoco.services.SpawnUrdf import _mujoco_compat
 
     urdf = tmp_path / 'r.urdf'
@@ -547,7 +547,9 @@ def test_link_visual_with_a_missing_mesh_is_dropped_and_the_robot_still_loads(tm
     compat, _, _ = _mujoco_compat(str(urdf))
     model = mujoco.MjSpec.from_file(compat).compile()
     assert model.nmesh == 0
-    assert model.ngeom == 1
+    assert model.geom_type.tolist() == [mujoco.mjtGeom.mjGEOM_BOX] * 2
+    assert sorted(zip(model.geom_group.tolist(), model.geom_contype.tolist(), strict=True)) == [(0, 1), (1, 0)]
+    assert model.body_mass[1] == pytest.approx(1.0)
 
 
 def test_deleting_bodies_compiles_once_and_frees_their_assets(store: SceneStore, tmp_path: Path):
