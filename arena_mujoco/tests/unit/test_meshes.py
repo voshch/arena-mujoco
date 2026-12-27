@@ -398,6 +398,14 @@ def test_material_uses_the_diffuse_texture_slot(store: SceneStore, tmp_path: Pat
     assert tuple(model.tex_data[model.tex_adr[texture] : model.tex_adr[texture] + 3]) == (200, 30, 30)
 
 
+def test_a_small_jpeg_shows_on_a_material(store: SceneStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv('ARENA_DATA_DIR', str(tmp_path / 'data'))
+    Image.new('RGB', (8, 8), (200, 30, 30)).save(tmp_path / 'base.jpg')
+    model, material = _material(store, tmp_path, 'diffuse_texture: texture_2d("./base.jpg", ::tex::gamma_srgb),\n')
+    texture = model.mat_texid[material, mujoco.mjtTextureRole.mjTEXROLE_RGB]
+    assert model.tex_data[model.tex_adr[texture] : model.tex_adr[texture] + 3].tolist() == pytest.approx((200, 30, 30), abs=3)
+
+
 def test_material_without_a_slot_finds_its_diffuse_image_by_name(store: SceneStore, tmp_path: Path):
     Image.new('RGB', (8, 8), (90, 60, 30)).save(tmp_path / 'cork_diff.png')
     Image.new('RGB', (8, 8), (0, 255, 0)).save(tmp_path / 'cork_multi_r_ao_b_diff.png')
@@ -442,6 +450,15 @@ def test_a_stated_color_replaces_the_guessed_one(store: SceneStore, tmp_path: Pa
     (tmp_path / 'annotation.yaml').write_text('color: "#B0ADAA"\n')
     model, material = _material(store, tmp_path, 'color diffuse_tint = color(0.838f, 0.802f, 0.775f)\n')
     assert model.mat_rgba[material] == pytest.approx((176 / 255, 173 / 255, 170 / 255, 1.0))
+
+
+def test_a_surface_that_names_no_material_is_plain_gray(store: SceneStore):
+    cache = store.asset_cache(0)
+    store.add_body(0, lambda spec: add_box_body(spec, 'wall', (0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0), (2.0, 0.1, 2.0), ensure_material(spec, cache, Material())))
+    store.recompile(0)
+    model = store.get_model(0)
+    wall = model.body_geomadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'wall')]
+    assert model.mat_rgba[model.geom_matid[wall]] == pytest.approx((0.6, 0.6, 0.6, 1.0))
 
 
 def test_box_prim_wears_its_material_and_a_bare_one_stays_plain(store: SceneStore, tmp_path: Path):

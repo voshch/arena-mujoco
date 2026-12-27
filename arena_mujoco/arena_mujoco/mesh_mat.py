@@ -43,6 +43,7 @@ _HULL_POINTS = 20_000
 COLLISION_GROUP = 3
 GLOW_VISUAL_PREFIX = 'glow_'
 _MAX_TEXTURE_PX = 1024
+_PLAIN_RGBA = (0.6, 0.6, 0.6, 1.0)
 _MIN_BOX_M = 1e-3
 
 _STALE_S = 30 * 86400.0
@@ -316,9 +317,6 @@ def part_material(spec: mujoco.MjSpec, cache: AssetCache, part: MeshPart) -> str
 
 def _rgba_for(key: str) -> list[float]:
     """Map a material id to a stable muted rgba so distinct materials read apart."""
-    key = (key or '').strip()
-    if not key:
-        return [0.6, 0.6, 0.6, 1.0]
     h = 0
     for c in key:
         h = (h * 131 + ord(c)) & 0xFFFFFF
@@ -331,9 +329,9 @@ def _rgba_for(key: str) -> list[float]:
 
 
 def _texture_file(image_path: str) -> str:
-    """image_path itself, or a cached copy scaled down to the texture size limit."""
+    """image_path itself, or a cached PNG copy of it within the texture size limit, the one format MuJoCo reads."""
     with Image.open(image_path) as img:
-        if max(img.size) <= _MAX_TEXTURE_PX:
+        if img.format == 'PNG' and max(img.size) <= _MAX_TEXTURE_PX:
             return image_path
         out = cache_home() / f'texture_{hulls.content_digest([Path(image_path)])[:16]}.png'
         if not out.is_file():
@@ -400,8 +398,10 @@ def _guessed_look(mdl_path: Path) -> Look | None:
 
 
 def ensure_material(spec: mujoco.MjSpec, cache: AssetCache, mat_msg: MaterialMsg) -> str:
-    """Realize a Material msg and return its name, a name-derived flat color when its file yields no albedo."""
+    """Realize a Material msg and return its name, a name-derived flat color when its file yields no albedo, plain gray when it names none."""
     hash_key = mat_msg.name or mat_msg.path
+    if not hash_key:
+        return ensure_rgba_material(spec, cache, _PLAIN_RGBA)
     flat_cache_key = ('flat', hash_key)
     known = cache.get(flat_cache_key)
     if known is not None:
