@@ -452,6 +452,15 @@ def test_a_stated_color_replaces_the_guessed_one(store: SceneStore, tmp_path: Pa
     assert model.mat_rgba[material] == pytest.approx((176 / 255, 173 / 255, 170 / 255, 1.0))
 
 
+def test_a_surface_that_names_no_material_is_plain_gray(store: SceneStore):
+    cache = store.asset_cache(0)
+    store.add_body(0, lambda spec: add_box_body(spec, 'wall', (0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0), (2.0, 0.1, 2.0), ensure_material(spec, cache, Material())))
+    store.recompile(0)
+    model = store.get_model(0)
+    wall = model.body_geomadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'wall')]
+    assert model.mat_rgba[model.geom_matid[wall]] == pytest.approx((0.6, 0.6, 0.6, 1.0))
+
+
 def test_box_prim_wears_its_material_and_a_bare_one_stays_plain(store: SceneStore, tmp_path: Path):
     from arena_mujoco import context
     from arena_mujoco.services.SpawnPrims import _add_prim
