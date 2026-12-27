@@ -3,6 +3,7 @@ name = "arena_mujoco"
 version = "0.0.0"
 dependencies = [
     "coacd",
+    "fast-simplification>=0.1.9",
     "glfw",
     "mujoco==4.0.0",
     "numpy",

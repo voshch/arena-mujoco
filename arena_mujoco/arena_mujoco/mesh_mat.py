@@ -39,7 +39,6 @@ _NATIVE_MESH_EXTS = ('.obj', '.stl', '.msh')
 _MAX_MESH_FACES = 200_000
 _STL_HEADER_BYTES = 84
 _STL_FACE_BYTES = 50
-_HULL_POINTS = 20_000
 COLLISION_GROUP = 3
 GLOW_VISUAL_PREFIX = 'glow_'
 _MAX_TEXTURE_PX = 1024
@@ -153,9 +152,9 @@ def clean() -> None:
 
 
 def _parts_variant(sources: Sequence[Path], texture_px: int) -> str:
-    """Cache variant of converted parts: the texture size, and the collada unit of a source not in meters."""
+    """Cache variant of converted parts: the face limit, the texture size, and the collada unit of a source not in meters."""
     units = [str(meter) for source in sources if (meter := collada_meter(source)) != 1.0]
-    return '|'.join([str(texture_px), *units])
+    return '|'.join([str(_MAX_MESH_FACES), str(texture_px), *units])
 
 
 def cached_parts(sources: Sequence[Path], build: Callable[[], list[PartGroup]], texture_px: int = _MAX_TEXTURE_PX) -> tuple[MeshPart, ...]:
@@ -217,27 +216,37 @@ def _albedo(visual: trimesh.visual.ColorVisuals | trimesh.visual.TextureVisuals)
     return (red, green, blue, alpha), material.image if visual.uv is not None else None
 
 
+def _thinned(mesh: trimesh.Trimesh, share: float) -> trimesh.Trimesh:
+    """mesh with share of its faces, those that change its surface least taken out first."""
+    import fast_simplification
+    import trimesh
+
+    welded = trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)
+    welded.merge_vertices(merge_tex=True, merge_norm=True)
+    size = float(np.ptp(welded.vertices, axis=0).max())
+    vertices, faces = fast_simplification.simplify(np.asarray(welded.vertices / size, np.float64), np.asarray(welded.faces, np.int32), target_count=max(4, int(share * len(mesh.faces))), agg=1.0)[:2]
+    return trimesh.Trimesh(np.asarray(vertices, np.float64) * size, faces, process=False)
+
+
 def _trimesh_groups(source: Path) -> list[PartGroup]:
-    """Geometry of source merged per material, each sub-mesh a convex hull when the file exceeds the face budget."""
+    """Geometry of source merged per material, plain sub-meshes thinned out when the file exceeds _MAX_MESH_FACES."""
     import trimesh
     import trimesh.visual
 
     loaded = load_in_meters(source)
     meshes = loaded.dump(concatenate=False) if isinstance(loaded, trimesh.Scene) else [loaded]
     meshes = [mesh for mesh in meshes if isinstance(mesh, trimesh.Trimesh) and len(mesh.faces)]
-    oversized = sum(len(mesh.faces) for mesh in meshes) > _MAX_MESH_FACES
+    share = _MAX_MESH_FACES / max(1, sum(len(mesh.faces) for mesh in meshes))
 
     merged: dict[object, dict] = {}
     for mesh in meshes:
         assert mesh.visual is not None
         rgba, image = _albedo(mesh.visual)
         uv = None
-        if oversized:
-            step = max(1, len(mesh.vertices) // _HULL_POINTS)
-            mesh = trimesh.convex.convex_hull(mesh.vertices[::step])
-            image = None
-        elif image is not None and isinstance(mesh.visual, trimesh.visual.TextureVisuals):
+        if image is not None and isinstance(mesh.visual, trimesh.visual.TextureVisuals):
             uv = np.asarray(mesh.visual.uv)
+        elif share < 1.0:
+            mesh = _thinned(mesh, share)
         key = ('texture', id(image)) if image is not None else ('rgba', rgba if rgba is None else tuple(round(c, 3) for c in rgba))
         entry = merged.setdefault(key, {'rgba': rgba, 'image': image, 'vertices': [], 'faces': [], 'uv': [], 'count': 0})
         entry['faces'].append(np.asarray(mesh.faces) + entry['count'])
