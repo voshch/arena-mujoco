@@ -331,9 +331,9 @@ def _rgba_for(key: str) -> list[float]:
 
 
 def _texture_file(image_path: str) -> str:
-    """image_path itself, or a cached copy scaled down to the texture size limit."""
+    """image_path itself, or a cached PNG copy of it within the texture size limit, the one format MuJoCo reads."""
     with Image.open(image_path) as img:
-        if max(img.size) <= _MAX_TEXTURE_PX:
+        if img.format == 'PNG' and max(img.size) <= _MAX_TEXTURE_PX:
             return image_path
         out = cache_home() / f'texture_{hulls.content_digest([Path(image_path)])[:16]}.png'
         if not out.is_file():

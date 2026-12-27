@@ -398,6 +398,14 @@ def test_material_uses_the_diffuse_texture_slot(store: SceneStore, tmp_path: Pat
     assert tuple(model.tex_data[model.tex_adr[texture] : model.tex_adr[texture] + 3]) == (200, 30, 30)
 
 
+def test_a_small_jpeg_shows_on_a_material(store: SceneStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv('ARENA_DATA_DIR', str(tmp_path / 'data'))
+    Image.new('RGB', (8, 8), (200, 30, 30)).save(tmp_path / 'base.jpg')
+    model, material = _material(store, tmp_path, 'diffuse_texture: texture_2d("./base.jpg", ::tex::gamma_srgb),\n')
+    texture = model.mat_texid[material, mujoco.mjtTextureRole.mjTEXROLE_RGB]
+    assert model.tex_data[model.tex_adr[texture] : model.tex_adr[texture] + 3].tolist() == pytest.approx((200, 30, 30), abs=3)
+
+
 def test_material_without_a_slot_finds_its_diffuse_image_by_name(store: SceneStore, tmp_path: Path):
     Image.new('RGB', (8, 8), (90, 60, 30)).save(tmp_path / 'cork_diff.png')
     Image.new('RGB', (8, 8), (0, 255, 0)).save(tmp_path / 'cork_multi_r_ao_b_diff.png')
