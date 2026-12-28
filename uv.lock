@@ -38,18 +38,18 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "coacd" },
-    { name = "fast-simplification", specifier = ">=0.1.9" },
-    { name = "glfw" },
+    { name = "coacd", specifier = ">=1.0,<2" },
+    { name = "fast-simplification", specifier = "~=0.2.0" },
+    { name = "glfw", specifier = "~=2.11" },
     { name = "mujoco", specifier = "==4.0.0" },
-    { name = "numpy" },
-    { name = "pillow" },
-    { name = "pycollada" },
-    { name = "pyopengl" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=7" },
-    { name = "scipy" },
-    { name = "shapely", specifier = ">=2.1" },
-    { name = "trimesh", specifier = ">=4,<5" },
+    { name = "numpy", specifier = "~=2.5" },
+    { name = "pillow", specifier = ">=13.0,<14" },
+    { name = "pycollada", specifier = "~=0.9.3" },
+    { name = "pyopengl", specifier = ">=4.0,<5" },
+    { name = "pytest", marker = "extra == 'test'", specifier = "~=9.2" },
+    { name = "scipy", specifier = "~=1.18" },
+    { name = "shapely", specifier = "~=2.2" },
+    { name = "trimesh", specifier = "~=4.12" },
 ]
 provides-extras = ["test"]
 
