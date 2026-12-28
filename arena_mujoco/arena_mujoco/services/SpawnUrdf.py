@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import tempfile
 import xml.etree.ElementTree as ET
@@ -16,7 +17,7 @@ from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
 from arena_mujoco.drives import JointDrive, joint_drives
 from arena_mujoco.gather import get_gather
-from arena_mujoco.mesh_mat import MeshPart, mesh_parts, part_material
+from arena_mujoco.mesh_mat import COLLISION_GROUP, MeshPart, mesh_parts, part_material
 from arena_mujoco.rollers import add_rollers, apply_friction, declared_friction, roller_wheels
 from arena_mujoco.scene import AssetCache, RejectedBodies, sanitize_id
 
@@ -300,6 +301,7 @@ def _mujoco_compat(urdf_path: str) -> tuple[str, dict[str, tuple[str, ...]], dic
                 el.attrib['joint'] = joint_map[joint]
 
     for link in root.findall('link'):
+        shown = link.find('visual') is not None
         for shape in [*link.findall('visual'), *link.findall('collision')]:
             mesh = shape.find('geometry/mesh')
             filename = '' if mesh is None else mesh.attrib.get('filename', '').removeprefix('file://')
@@ -316,6 +318,11 @@ def _mujoco_compat(urdf_path: str) -> tuple[str, dict[str, tuple[str, ...]], dic
                 continue
             _parts_by_file[parts[0].file] = parts
             mesh.attrib['filename'] = parts[0].file
+        if shown and link.find('visual') is None:
+            for collision in link.findall('collision'):
+                stand_in = copy.deepcopy(collision)
+                stand_in.tag = 'visual'
+                link.append(stand_in)
 
     for joint_el in root.findall('joint'):
         for tag in ('parent', 'child'):
@@ -332,6 +339,13 @@ def _mujoco_compat(urdf_path: str) -> tuple[str, dict[str, tuple[str, ...]], dic
     tree.write(tmp.name, encoding='unicode', xml_declaration=True)
     tmp.close()
     return tmp.name, command_interfaces, sensors
+
+
+def _hide_collision_shapes(robot_spec: mujoco.MjSpec) -> None:
+    """Put the colliding geoms into the group no camera and no lidar sees."""
+    for geom in robot_spec.geoms:
+        if geom.contype or geom.conaffinity:
+            geom.group = COLLISION_GROUP
 
 
 def _exclude_self_contacts(robot_spec: mujoco.MjSpec) -> None:
@@ -424,6 +438,7 @@ def _add_robot(request: SpawnUrdf.Request) -> tuple[RobotEntry, list[str]]:
     joint_names = tuple(joint.name for joint in robot_spec.joints if joint.name)
     urdf_root = ET.parse(request.urdf_path).getroot()
     apply_friction(robot_spec, declared_friction(urdf_root))
+    _hide_collision_shapes(robot_spec)
     add_rollers(robot_spec, roller_wheels(urdf_root))
     _exclude_self_contacts(robot_spec)
 

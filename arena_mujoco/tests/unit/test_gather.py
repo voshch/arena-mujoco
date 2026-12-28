@@ -177,3 +177,31 @@ def test_a_robot_whose_sensors_cannot_be_set_up_is_refused_whole(server, tmp_pat
     assert not [element.name for element in (*spec.bodies, *spec.sites, *spec.joints, *spec.actuators) if 'cart' in element.name]
     (kept,) = server.replies(server.send('SpawnUrdf', **{**_cart(tmp_path, 'cart'), 'robot_model': 'jackal'}, sensors=sensors[:1]))
     assert [kept.path] == _roots(server)
+
+
+def test_a_robot_shows_its_visuals_and_none_of_its_collision_shapes(server, tmp_path: Path) -> None:
+    import mujoco
+    import numpy as np
+
+    from arena_mujoco.mesh_mat import COLLISION_GROUP
+
+    urdf = tmp_path / 'mecanum.urdf'
+    urdf.write_text(
+        _CART.replace('<robot name="cart">', '<robot name="cart" xmlns:gz="http://gazebosim.org/schema">')
+        .replace('<cylinder radius="0.2" length="0.1"/></geometry></collision>', '<sphere radius="0.2"/></geometry></collision>')
+        .replace('<collision><geometry><box size="1 1 0.2"/>', '<visual><geometry><box size="0.6 0.6 0.2"/></geometry></visual><collision><geometry><box size="1 1 0.2"/>')
+        .replace('<ros2_control', '<gazebo reference="wheel"><collision><surface><friction><ode><mu>1.0</mu><mu2>0.0</mu2><fdir1 gz:expressed_in="base">0.7 0.7 0</fdir1></ode></friction></surface></collision></gazebo><ros2_control')
+    )
+    (reply,) = server.replies(server.send('SpawnUrdf', **{**_cart(tmp_path, 'cart'), 'urdf_path': str(urdf)}))
+    assert reply.path
+    model, data = server.store.get_model(0), server.store.get_data(0)
+    colliding = (model.geom_contype | model.geom_conaffinity) != 0
+    robot = model.body_rootid[model.geom_bodyid] == model.body_rootid[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, reply.path)]
+    rollers = [geom for geom in np.flatnonzero(robot) if '_roller_' in model.body(int(model.geom_bodyid[geom])).name]
+    assert len(rollers) == 24
+    assert set(model.geom_group[robot & colliding]) == {COLLISION_GROUP}
+    assert np.count_nonzero(robot & (model.geom_group != COLLISION_GROUP)) == 1
+    hit = np.zeros(1, dtype=np.int32)
+    seen = np.array([1, 1, 0, 0, 1, 0], dtype=np.uint8)
+    start = data.xpos[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, reply.path)] + np.array([2.0, 0.0, 0.0])
+    assert mujoco.mj_ray(model, data, start, np.array([-1.0, 0.0, 0.0]), seen, 1, -1, hit) == pytest.approx(1.7, abs=1e-3)

@@ -332,15 +332,35 @@ def test_degenerate_box_gets_a_positive_thickness(store: SceneStore):
     assert model.geom_size[geom] == pytest.approx((0.5, 0.0005, 0.25))
 
 
-def test_stl_beyond_the_native_face_limit_is_converted(tmp_path: Path):
-    sphere = trimesh.creation.icosphere(subdivisions=7)
+@pytest.mark.parametrize('radius', [1.0, 1000.0])
+def test_stl_beyond_the_native_face_limit_is_thinned_out_to_it(tmp_path: Path, radius: float):
+    sphere = trimesh.creation.icosphere(subdivisions=7, radius=radius)
     assert len(sphere.faces) > 200_000
     path = tmp_path / 'dense.stl'
     sphere.export(str(path))
     (part,) = mesh_parts(str(path))
     assert part.file.endswith('.obj')
     assert part.rgba is None
-    assert 1000 < Path(part.file).read_text().count('\nf ') < 200_000
+    assert 190_000 < Path(part.file).read_text().count('\nf ') <= 200_000
+    thinned = trimesh.load_mesh(part.file)
+    assert np.linalg.norm(thinned.vertices, axis=1) == pytest.approx(radius, rel=1e-3)
+
+
+def test_a_ray_reaches_the_bottom_of_a_dent_in_a_dense_mesh(tmp_path: Path):
+    bowl = trimesh.creation.icosphere(subdivisions=7)
+    bowl.vertices[bowl.vertices[:, 2] > 0.0, 2] *= -0.5
+    path = tmp_path / 'bowl.stl'
+    bowl.export(str(path))
+    (part,) = mesh_parts(str(path))
+    spec = mujoco.MjSpec()
+    spec.add_mesh(name='bowl', file=part.file)
+    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname='bowl', contype=0, conaffinity=0)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    hit = np.zeros(1, dtype=np.int32)
+    distance = mujoco.mj_ray(model, data, np.array([0.01, 0.02, 2.0]), np.array([0.0, 0.0, -1.0]), None, 1, -1, hit)
+    assert distance == pytest.approx(2.5, abs=0.01)
 
 
 def test_a_mesh_with_a_piece_mujoco_refuses_collides_as_its_hull(store: SceneStore, tmp_path: Path):
@@ -517,7 +537,7 @@ def test_edit_prims_sets_the_velocity_of_non_static_prims_only(store: SceneStore
     assert store.get_body_pose(0, 'crate')[0] == pytest.approx((5.0, 0.0, 1.0))
 
 
-def test_link_visual_with_a_missing_mesh_is_dropped_and_the_robot_still_loads(tmp_path: Path):
+def test_link_visual_with_a_missing_mesh_is_replaced_by_the_collision_shape(tmp_path: Path):
     from arena_mujoco.services.SpawnUrdf import _mujoco_compat
 
     urdf = tmp_path / 'r.urdf'
@@ -527,7 +547,9 @@ def test_link_visual_with_a_missing_mesh_is_dropped_and_the_robot_still_loads(tm
     compat, _, _ = _mujoco_compat(str(urdf))
     model = mujoco.MjSpec.from_file(compat).compile()
     assert model.nmesh == 0
-    assert model.ngeom == 1
+    assert model.geom_type.tolist() == [mujoco.mjtGeom.mjGEOM_BOX] * 2
+    assert sorted(zip(model.geom_group.tolist(), model.geom_contype.tolist(), strict=True)) == [(0, 1), (1, 0)]
+    assert model.body_mass[1] == pytest.approx(1.0)
 
 
 def test_deleting_bodies_compiles_once_and_frees_their_assets(store: SceneStore, tmp_path: Path):
