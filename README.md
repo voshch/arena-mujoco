@@ -290,10 +290,10 @@ arena launch sim:=mujoco
 The `arena_runtime` launch wires `run_mujoco.launch.py` when `sim:=mujoco`. To start the server alone:
 
 ```bash
-ros2 launch arena_mujoco run_mujoco.launch.py [headless:=True] [render_only:=true] [viewport:=false] [viewport.resolution:=WxH] [log_level:=info]
+ros2 launch arena_mujoco run_mujoco.launch.py [headless:=True] [anon:=true] [render_only:=true] [viewport:=false] [viewport.resolution:=WxH] [log_level:=info]
 ```
 
-`--headless False` (the default) attempts to open MuJoCo's window on env 0 after it is first compiled (`viewport/window.py`). The window draws on its own thread, straight from the compiled model and from a copy of the data: a renderer that cannot keep up skips frames instead of holding the sim. Its camera frames everything standing in the env after each recompile until the user moves it.
+`--headless False` (the default) attempts to open MuJoCo's window on env 0 after it is first compiled (`viewport/window.py`). The window draws on its own thread, straight from the compiled model and from a copy of the data: a renderer that cannot keep up skips frames instead of holding the sim. Its title is `MuJoCo : Arena`, without the name under `anon:=true`. Its camera frames everything standing in the env after each recompile until the user moves it.
 
 The sim thread copies env 0's data for the viewer at the end of a tick, at most 30 times per wall second, under the window's lock. In-place edits of the model (moved static bodies, lights, glow) show without a copy. A recompile loads the new model on a thread of its own, and the sim's data is not copied until that is done. The window runs in MuJoCo's managed mode with nobody stepping it, because `mujoco.viewer.launch_passive` copies every model it loads and frees none of them before it closes (MuJoCo 4.0.0, `Simulate::LoadOnRenderThread`), 1 GB per recompile of hospital_1. Its pause, step and history keys therefore act on the viewer's copy of the data only, until the next one arrives.
 

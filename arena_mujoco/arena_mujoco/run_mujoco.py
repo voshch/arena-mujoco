@@ -297,7 +297,7 @@ def main(args: list[str] | None = None) -> None:
 
     faulthandler.register(signal.SIGUSR1, all_threads=True)
 
-    scene_store = SceneStore(capture_size)
+    scene_store = SceneStore(capture_size, title='' if _arg_bool('--anon', False) else 'Arena')
     context.set_scene_store(scene_store)
 
     rclpy.init(args=[])

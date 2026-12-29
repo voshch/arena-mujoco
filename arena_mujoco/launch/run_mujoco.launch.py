@@ -55,6 +55,8 @@ def _server(context: launch.LaunchContext) -> list[launch.Action]:
                 LaunchConfiguration('log_level'),
                 '--headless',
                 headless,
+                '--anon',
+                LaunchConfiguration('anon'),
                 '--render_only',
                 LaunchConfiguration('render_only'),
                 '--viewport',
@@ -81,6 +83,13 @@ def generate_launch_description():
         name='headless',
         default_value='False',
         description='Run the MuJoCo server without its viewer window.',
+    )
+
+    LaunchArgument(
+        name='anon',
+        default_value='false',
+        choices=['true', 'false'],
+        description="true = a viewer window without Arena's name in its title.",
     )
 
     LaunchArgument(
