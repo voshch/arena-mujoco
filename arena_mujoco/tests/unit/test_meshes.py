@@ -12,7 +12,7 @@ from arena_mujoco_msgs.srv import EditPrims
 from geometry_msgs.msg import Point, Pose, Vector3
 from PIL import Image
 
-from arena_mujoco.mesh_mat import COLLISION_GROUP, add_box_body, add_hull_geoms, add_mesh_body, collision_pieces, ensure_material, mesh_parts, scale_body
+from arena_mujoco.mesh_mat import COLLISION_GROUP, add_box_body, add_hull_geoms, add_mesh_body, collision_pieces, ensure_material, mesh_parts, scale_body, srgb
 from arena_mujoco.scene import RejectedBodies, SceneStore
 from arena_mujoco.sensors.laser import cast_rays
 from arena_mujoco.services.SpawnUrdf import _attach_robot
@@ -89,6 +89,18 @@ def test_converted_mesh_has_one_part_per_material(tmp_path: Path):
     assert all(part.texture is None and part.file.endswith('.obj') for part in parts)
     faces = {tuple(round(c) for c in part.rgba): Path(part.file).read_text().count('\nf ') for part in parts}
     assert faces == {(1, 0, 0, 1): 12, (0, 1, 0, 1): 24}
+
+
+def test_srgb_encodes_a_linear_channel():
+    assert [srgb(linear) for linear in (0.0, 0.002, 0.214, 1.0)] == pytest.approx([0.0, 0.0258, 0.5, 1.0], abs=1e-3)
+
+
+@pytest.mark.parametrize('suffix', ['.glb', '.dae'])
+def test_a_plain_color_is_drawn_srgb_encoded(tmp_path: Path, suffix: str):
+    path = tmp_path / f'box{suffix}'
+    _colored_box((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (0.2, 0.4, 0.6, 1.0)).export(str(path))
+    (part,) = mesh_parts(str(path))
+    assert part.rgba == pytest.approx((srgb(0.2), srgb(0.4), srgb(0.6), 1.0), abs=0.01)
 
 
 def test_textured_part_keeps_uv_and_a_size_limited_texture(tmp_path: Path):
