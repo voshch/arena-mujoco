@@ -52,6 +52,7 @@ def _run(first: list[tuple[mujoco.MjModel, mujoco.MjData]], opened: queue.Queue[
         if not glfw.init():
             raise mujoco.FatalError('could not initialize GLFW')
         sim = _Simulate(camera, option, perturb, None, True, None)
+        sim.ui0_enable = sim.ui1_enable = False
     except Exception as exc:  # noqa: BLE001 - handed to the caller of open_window
         opened.put(exc)
         return
