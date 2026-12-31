@@ -502,8 +502,9 @@ def _step_scene(scene: _EnvScene, n: int) -> None:
 class SceneStore:
     """Per-env MuJoCo scene registry owning one MjModel/MjData per env."""
 
-    def __init__(self, capture_size: tuple[int, int] = DEFAULT_CAPTURE_SIZE, rates: LoopRates | None = None) -> None:
+    def __init__(self, capture_size: tuple[int, int] = DEFAULT_CAPTURE_SIZE, rates: LoopRates | None = None, title: str = '') -> None:
         self.capture_size = capture_size
+        self.title = title
         self.rates = rates or LoopRates()
         self._envs: dict[int, _EnvScene] = {}
         self._time_base = 0.0
@@ -535,6 +536,8 @@ class SceneStore:
         if env_id in self._envs:
             return
         scene = _EnvScene(env_id, self.capture_size, self.rates.physics)
+        if self.title:
+            scene.spec.modelname = self.title
         self._envs[env_id] = scene
         self.recompile(env_id)
         assert scene.data is not None
