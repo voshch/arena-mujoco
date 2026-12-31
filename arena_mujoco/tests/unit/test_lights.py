@@ -12,7 +12,7 @@ from geometry_msgs.msg import Point, Pose, Vector3
 
 from arena_mujoco import context
 from arena_mujoco.lights import DEFAULT_SUN, DOME_GAIN, FILL_GAIN, GLOW_RESPONSE, REFERENCE_LUX, REFLECTANCE, RIG_GAIN, SLOTS, Headlight, Light, Lighting, glow_material, lighting
-from arena_mujoco.mesh_mat import COLLISION_GROUP, add_box_body
+from arena_mujoco.mesh_mat import COLLISION_GROUP, add_box_body, srgb
 from arena_mujoco.scene import SceneStore
 from arena_mujoco.services.Lights import _delete_lights_cb, _set_lights_cb, _spawn_lights_cb
 from arena_mujoco.services.SpawnPrims import _add_prim
@@ -301,6 +301,7 @@ def test_light_services_spawn_set_and_delete_per_env():
 
 
 _SHADE = (0.85, 0.8, 0.7, 1.0)
+_SHADE_SHOWN = (*map(srgb, _SHADE[:3]), 1.0)
 _WARM = (1.0, 0.7, 0.4)
 
 
@@ -334,7 +335,7 @@ def _glow_ids(model: mujoco.MjModel, owner: str) -> list[int]:
 def test_each_lamp_glows_with_its_own_light_and_is_its_own_color_while_off(lamps: SceneStore):
     model = lamps.get_model(0)
     (a,), (b,) = _glow_ids(model, 'lamp_a'), _glow_ids(model, 'lamp_b')
-    assert tuple(model.mat_rgba[a]) == pytest.approx(_SHADE, abs=0.01)
+    assert tuple(model.mat_rgba[a]) == pytest.approx(_SHADE_SHOWN, abs=0.01)
     lamp_bodies = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name) for name in ('lamp_a', 'lamp_b')]
     for body in lamp_bodies:
         geoms = range(model.body_geomadr[body], model.body_geomadr[body] + model.body_geomnum[body])
@@ -349,7 +350,7 @@ def test_each_lamp_glows_with_its_own_light_and_is_its_own_color_while_off(lamps
     assert not env.glow(model)
     assert (model.mat_emission[a], model.mat_emission[b]) == (1.0, 0.0)
     assert tuple(model.mat_rgba[a]) == pytest.approx((*_WARM, 1.0))
-    assert tuple(model.mat_rgba[b]) == pytest.approx(_SHADE, abs=0.01)
+    assert tuple(model.mat_rgba[b]) == pytest.approx(_SHADE_SHOWN, abs=0.01)
 
     env.set_output('a', 0.3, [])
     assert env.glow(model)
@@ -357,7 +358,7 @@ def test_each_lamp_glows_with_its_own_light_and_is_its_own_color_while_off(lamps
     env.set_output('a', 1.0, [False])
     assert env.glow(model)
     assert model.mat_emission[a] == 0.0
-    assert tuple(model.mat_rgba[a]) == pytest.approx(_SHADE, abs=0.01)
+    assert tuple(model.mat_rgba[a]) == pytest.approx(_SHADE_SHOWN, abs=0.01)
 
     env.set_output('b', 1.0, [])
     env.remove('a')

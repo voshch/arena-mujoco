@@ -13,7 +13,7 @@ from PIL import Image
 
 from arena_assets.rig import Rig as BodyRig
 from arena_assets.rig import rig_of
-from arena_mujoco.mesh_mat import MeshPart, cache_entry, is_cached, part_material
+from arena_mujoco.mesh_mat import MeshPart, cache_entry, is_cached, part_material, srgb
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -280,7 +280,7 @@ def _diffuse(material: collada.material.Material, mesh_dir: Path) -> tuple[tuple
     if diffuse is None:
         return None, None
     red, green, blue, alpha = (float(channel) for channel in diffuse)
-    return (red, green, blue, alpha), None
+    return (srgb(red), srgb(green), srgb(blue), alpha), None
 
 
 def _drawn(image: Image.Image, uv: np.ndarray) -> np.ndarray:
@@ -532,7 +532,7 @@ def _read_rig(out_dir: Path, z_offset: float, body_rig: BodyRig | None) -> Rig:
         )
 
 
-_RIG_VARIANT = f'bones at joints, neutral stance from the clip, clear triangles left out:{_TEXTURE_PX}'
+_RIG_VARIANT = f'bones at joints, neutral stance from the clip, clear triangles left out, srgb colors:{_TEXTURE_PX}'
 _rigs: dict[str, Rig] = {}
 
 

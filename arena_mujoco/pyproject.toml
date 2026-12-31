@@ -2,22 +2,22 @@
 name = "arena_mujoco"
 version = "0.0.0"
 dependencies = [
-    "coacd",
-    "fast-simplification>=0.1.9",
-    "glfw",
+    "coacd>=1.0,<2",
+    "fast-simplification~=0.2.0",
+    "glfw~=2.11",
     "mujoco==4.0.0",
-    "numpy",
-    "pillow",
-    "pycollada",
-    "pyopengl",
-    "scipy",
-    "shapely>=2.1",
-    "trimesh>=4,<5",
+    "numpy~=2.5",
+    "pillow>=13.0,<14",
+    "pycollada~=0.9.3",
+    "pyopengl>=4.0,<5",
+    "scipy~=1.18",
+    "shapely~=2.2",
+    "trimesh~=4.12",
 ]
 dynamic = ["description", "license", "maintainers", "scripts"]
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
+test = ["pytest~=9.2"]
 
 [tool.uv]
 package = false

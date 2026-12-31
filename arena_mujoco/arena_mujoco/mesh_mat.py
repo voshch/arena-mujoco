@@ -152,9 +152,9 @@ def clean() -> None:
 
 
 def _parts_variant(sources: Sequence[Path], texture_px: int) -> str:
-    """Cache variant of converted parts: the face limit, the texture size, and the collada unit of a source not in meters."""
+    """Cache variant of converted parts: the face limit, the texture size, the color encoding, and the collada unit of a source not in meters."""
     units = [str(meter) for source in sources if (meter := collada_meter(source)) != 1.0]
-    return '|'.join([str(_MAX_MESH_FACES), str(texture_px), *units])
+    return '|'.join([str(_MAX_MESH_FACES), str(texture_px), 'srgb', *units])
 
 
 def cached_parts(sources: Sequence[Path], build: Callable[[], list[PartGroup]], texture_px: int = _MAX_TEXTURE_PX) -> tuple[MeshPart, ...]:
@@ -200,6 +200,11 @@ def _converted_parts(source: Path) -> tuple[MeshPart, ...]:
     return cached_parts([source], lambda: _trimesh_groups(source))
 
 
+def srgb(linear: float) -> float:
+    """A linear color channel in [0, 1] as MuJoCo shows it, sRGB encoded."""
+    return 12.92 * linear if linear <= 0.0031308 else 1.055 * linear ** (1 / 2.4) - 0.055
+
+
 def _albedo(visual: trimesh.visual.ColorVisuals | trimesh.visual.TextureVisuals) -> tuple[tuple[float, float, float, float] | None, Image.Image | None]:
     """Diffuse color (None when the file sets none) and, with texture coordinates present, the diffuse image."""
     import trimesh.visual.material
@@ -213,7 +218,7 @@ def _albedo(visual: trimesh.visual.ColorVisuals | trimesh.visual.TextureVisuals)
     if isinstance(material, trimesh.visual.material.PBRMaterial):
         material = material.to_simple()
     red, green, blue, alpha = (float(c) / 255.0 for c in material.diffuse)
-    return (red, green, blue, alpha), material.image if visual.uv is not None else None
+    return (srgb(red), srgb(green), srgb(blue), alpha), material.image if visual.uv is not None else None
 
 
 def _thinned(mesh: trimesh.Trimesh, share: float) -> trimesh.Trimesh:
@@ -719,4 +724,5 @@ __all__ = [
     'part_material',
     'piece_bounds',
     'scale_body',
+    'srgb',
 ]

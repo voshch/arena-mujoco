@@ -18,6 +18,7 @@ from arena_assets.rig import Rig as BodyRig
 from arena_assets.rig import write_rig
 from arena_mujoco import context
 from arena_mujoco.humans import Rig, SkinPart, Wire, _quaternions, _sole_pairs, _soles, actor_rig, clip_frames, joint_poses, quaternion_matrix, read_actor
+from arena_mujoco.mesh_mat import srgb
 from arena_mujoco.scene import SceneStore
 from arena_mujoco.sensors.laser import cast_rays
 from arena_mujoco.services.SpawnPedestrians import release_pedestrians, reset_env, spawn_pedestrians_service, update_pedestrians
@@ -122,7 +123,7 @@ def test_rig_poses_the_skin_by_its_clips_with_the_root_advance_removed(actor_sdf
     (part,) = rig.parts
     assert rig.bones == ('Hips', 'LeftLeg')
     assert rig.z_offset == pytest.approx(-0.04)
-    assert part.rgba == pytest.approx((0.2, 0.4, 0.6, 1.0))
+    assert part.rgba == pytest.approx((srgb(0.2), srgb(0.4), srgb(0.6), 1.0))
     assert _skinned(rig, *rig.clips['idle'].pose(0.0)) == _KNEE_UP
 
     walk = rig.clips['walk']
