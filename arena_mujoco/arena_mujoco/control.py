@@ -134,21 +134,27 @@ class _Robot:
                 self._staged[actuator_id] = position
                 data.ctrl[actuator_id] = position
 
-    def apply_and_publish(self, sim_time: float) -> None:
-        """Apply staged ctrl onto data, then publish joint states (rate-limited)."""
+    def apply(self) -> tuple[mujoco.MjModel, mujoco.MjData] | None:
+        """Write the staged commands onto the env's data, returned with its model, None without one."""
         store = get_scene_store()
         model = store.get_model(self.env_id)
         data = store.get_data(self.env_id)
         if model is None or data is None:
-            return
+            return None
         if self._model is not model:
             self.resolve(model)
         if self.released and self._released_model is not model:
             self._release_holds(model)
         for actuator_id, value in self._staged.items():
             data.ctrl[actuator_id] = value
-        if self.pub is None:
+        return model, data
+
+    def apply_and_publish(self, sim_time: float) -> None:
+        """Write the staged commands, then publish the joint states."""
+        live = self.apply()
+        if live is None or self.pub is None:
             return
+        model, data = live
         self.pub.publish(self._joint_state_msg(model, data, sim_time, self.joint_names))
         if self.mimic_pub is not None:
             self.mimic_pub.publish(self._joint_state_msg(model, data, sim_time, self.mimics))
@@ -412,6 +418,12 @@ def _despawn(env_id: int, robot_entry: RobotEntry) -> None:
         del _robots[key]
 
 
+def _pre_step() -> None:
+    """Apply the commands that have arrived since the last step."""
+    for robot in _robots.values():
+        robot.apply()
+
+
 def _pump() -> None:
     """Apply staged commands and publish joint states for every active robot."""
     store = get_scene_store()
@@ -427,6 +439,7 @@ def _namespace(robot_entry: RobotEntry) -> str:
 hooks.register_pre_compile(_pre_compile)
 hooks.register_post_spawn(_post_spawn)
 hooks.register_despawn(_despawn)
+hooks.register_pre_step(_pre_step)
 hooks.register_pump(_pump)
 
 

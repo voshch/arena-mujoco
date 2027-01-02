@@ -50,6 +50,7 @@ arena_runtime (per-env)                 arena_mujoco process
 - `pre_compile(env_id, spec, robot_root_body, robot_entry, joint_names)` - mutates the spec before recompile (add actuators, cameras, sites).
 - `post_spawn(env_id, name, robot_entry, joint_names)` - runs after recompile when model and data are live; creates ROS publishers and subscribers.
 - `despawn(env_id, robot_entry)` - runs when a robot's body is deleted (by name, by env prefix or by `ResetWorld`); destroys the publishers and subscriptions `post_spawn` created.
+- `pre_step()` - called right before every tick's step; applies the joint commands that have arrived, so a command received while the sim is held acts in the next step.
 - `pump()` - called once per tick of sim time; drains staged commands and publishes sensor data.
 
 Modules register themselves at import time (`control.py`, `odom.py`, `sensors/__init__.py`).

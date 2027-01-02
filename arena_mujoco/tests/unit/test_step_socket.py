@@ -146,3 +146,34 @@ def test_a_robot_that_joins_a_paused_env_between_two_steps_is_in_the_second(cont
     node._step_n(10)
     assert store.get_model(7).nbody == model.nbody + 2
     assert store.get_data(7).body('robot').xpos[2] < 5.0
+
+
+def test_a_command_received_in_a_held_sim_acts_in_the_next_step(controller) -> None:
+    import mujoco
+    import sensor_msgs.msg
+    from arena_mujoco import control
+    from std_srvs.srv import Trigger
+
+    def arm(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        body = spec.worldbody.add_body(name='arm', pos=[0.0, 0.0, 5.0])
+        body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.1, 0.1, 0.1])
+        body.add_joint(name='arm_hinge', axis=[0.0, 0.0, 1.0])
+        servo = spec.add_actuator(name='servo', trntype=mujoco.mjtTrn.mjTRN_JOINT, target='arm_hinge')
+        servo.set_to_position(kp=100.0)
+        return body
+
+    node, store = controller
+    store.ensure_env(7)
+    store.add_body(7, arm)
+    store.recompile(7)
+    robot = control._Robot(7, ('hinge',), {'hinge': ('servo', '', '')}, 'arm')
+    robot.mjcf_joints = {'hinge': 'arm_hinge'}
+    control._robots[(7, 'arm')] = robot
+    try:
+        node._cb_pause(Trigger.Request(), Trigger.Response())
+        node._step_n(10)
+        robot.stage_position(sensor_msgs.msg.JointState(name=['hinge'], position=[0.5]))
+        node._step_n(10)
+        assert store.get_data(7).joint('arm_hinge').qpos[0] > 0.0
+    finally:
+        del control._robots[(7, 'arm')]

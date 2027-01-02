@@ -195,6 +195,7 @@ class MujocoController(SceneNode):
         """Step every env n physics steps, draining the pumps after each tick."""
         while n > 0:
             chunk = min(n, self._steps_per_tick)
+            hooks.run_pre_steps()
             self._scene_store.step(chunk)
             hooks.run_pumps()
             n -= chunk

@@ -22,6 +22,7 @@ _node: rclpy.node.Node | None = None
 _pre_compile: list[PreCompileHook] = []
 _post_spawn: list[PostSpawnHook] = []
 _despawn: list[DespawnHook] = []
+_pre_steps: list[Pump] = []
 _pumps: list[Pump] = []
 
 
@@ -53,6 +54,11 @@ def register_despawn(fn: DespawnHook) -> None:
     _despawn.append(fn)
 
 
+def register_pre_step(fn: Pump) -> None:
+    """Register a hook fired right before every server step so what has arrived takes effect in it."""
+    _pre_steps.append(fn)
+
+
 def register_pump(fn: Pump) -> None:
     """Register a per-tick pump fired once after each server step."""
     _pumps.append(fn)
@@ -60,7 +66,7 @@ def register_pump(fn: Pump) -> None:
 
 def clear() -> None:
     """Drop every registered hook and pump."""
-    for registered in (_pre_compile, _post_spawn, _despawn, _pumps):
+    for registered in (_pre_compile, _post_spawn, _despawn, _pre_steps, _pumps):
         registered.clear()
 
 
@@ -93,6 +99,12 @@ def fire_despawn(env_id: int, robot_entry: RobotEntry) -> None:
         fn(env_id, robot_entry)
 
 
+def run_pre_steps() -> None:
+    """Run every registered pre-step hook once, in registration order."""
+    for fn in _pre_steps:
+        fn()
+
+
 def run_pumps() -> None:
     """Run every registered pump once, in registration order."""
     for fn in _pumps:
@@ -108,7 +120,9 @@ __all__ = [
     'register_despawn',
     'register_post_spawn',
     'register_pre_compile',
+    'register_pre_step',
     'register_pump',
+    'run_pre_steps',
     'run_pumps',
     'set_node',
 ]
